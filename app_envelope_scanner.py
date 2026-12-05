@@ -25,19 +25,20 @@ WS_URL = (
     else "wss://api.kiwoom.com:10000/api/websocket"
 )
 
-# 엔벨로프(20, 20) 기본 파라미터
 ENVELOPE_PERIOD = 20
-ENVELOPE_PERCENT = 20.0       # MA20 * (1 + 20/100)
-LOOKBACK_BREAKOUT_DAYS = 5  # 이전 5거래일 내 돌파 이력
-API_PACING_SEC = 0.35         # TR 호출 간 최소 간격 (유량제어 보호)
+ENVELOPE_PERCENT = 20.0
+LOOKBACK_BREAKOUT_DAYS = 5
+API_PACING_SEC = 0.35
 
-# 저장 파일 경로
 SNAPSHOT_FILE = Path("envelope_scanner_snapshot.json")
 LOCAL_KEYS_FILE = Path("kiwoom_local_keys.json")
+DEFAULT_GITHUB_SNAPSHOT_URL = (
+    "https://raw.githubusercontent.com/carreras74/kiwoom-envelope-scanner/main/envelope_scanner_snapshot.json"
+)
 
 
 # ==============================================================================
-# 2. 파싱 및 로컬 저장/불러오기 유틸리티
+# 2. 파싱 및 저장/불러오기 유틸리티
 # ==============================================================================
 def today_str() -> str:
     return datetime.datetime.now().strftime("%Y%m%d")
@@ -89,6 +90,30 @@ def load_json_safe(path: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def load_github_snapshot(raw_url: str) -> dict[str, Any] | None:
+    url = raw_url.strip()
+    if not url:
+        return None
+    cache_bust_url = f"{url}?t={int(time.time())}"
+    resp = requests.get(cache_bust_url, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, dict) else None
+
+
+def load_initial_snapshot() -> dict[str, Any]:
+    try:
+        gh_data = load_github_snapshot(DEFAULT_GITHUB_SNAPSHOT_URL)
+        if gh_data and gh_data.get("rows"):
+            return gh_data
+    except Exception:
+        pass
+    local_data = load_json_safe(SNAPSHOT_FILE)
+    if local_data and local_data.get("rows"):
+        return local_data
+    return local_data or {"scanned_at": "미실행", "seq": "-", "rows": []}
 
 
 def load_initial_keys() -> tuple[str, str]:
@@ -269,7 +294,6 @@ class KiwoomScannerClient:
         return asyncio.run(self._fetch_condition_hits_async(condition_name, stex_tp))
 
     def get_daily_chart(self, stk_cd: str, base_dt: str | None = None) -> list[dict[str, Any]]:
-        """주식일봉차트조회요청 (ka10081) -> 일자 오름차순 정렬"""
         data = self.post_tr(
             endpoint="/api/dostk/chart",
             api_id="ka10081",
@@ -422,25 +446,100 @@ def run_scan_once(
 
 
 # ==============================================================================
-# 5. Streamlit 화면 구성
+# 5. Streamlit 화면 구성 (GitHub 스냅샷 자동 연동 + 10분 주기 갱신)
 # ==============================================================================
 st.set_page_config(page_title=f"{CONDITION_NAME} 스캐너", layout="wide")
 
 init_app_key, init_secret_key = load_initial_keys()
 
 if "scanner_data" not in st.session_state:
-    loaded = load_json_safe(SNAPSHOT_FILE)
-    st.session_state["scanner_data"] = loaded or {
-        "scanned_at": "미실행",
-        "seq": "-",
-        "rows": [],
-    }
+    st.session_state["scanner_data"] = load_initial_snapshot()
 
-st.title(f"📈 '{CONDITION_NAME}' 실시간 확인 앱")
-st.caption("영웅문 조건검색식 연동 · 엔벨로프(20, 20) 상단 상회 및 이전 5거래일 내 돌파 종목 확인")
+st.title(f"📈 '{CONDITION_NAME}' 스캐너")
+st.caption("GitHub 스냅샷 연동 · 엔벨로프(20, 20) 상단 상회 및 이전 5거래일 내 돌파 종목")
 
-with st.container(border=True):
-    st.subheader("🔑 키움 실전 API 인증 정보 및 스캔 옵션")
+snap = st.session_state["scanner_data"]
+
+btn1, btn2, btn3 = st.columns([1.3, 1.3, 1.4])
+scan_clicked = btn1.button("🔍 지금 스캔 실행 (로컬 PC용)", type="primary", use_container_width=True)
+gh_reload_clicked = btn2.button("☁️ GitHub 최신 결과 불러오기", use_container_width=True)
+clear_clicked = btn3.button("🧹 화면 초기화", use_container_width=True)
+
+with st.expander("☁️ GitHub 스냅샷 URL 및 10분 자동 새로고침 설정", expanded=False):
+    gh_raw_url = st.text_input(
+        "GitHub Raw JSON URL",
+        value=DEFAULT_GITHUB_SNAPSHOT_URL,
+    )
+    refresh_options = [0, 60, 180, 300, 600]
+    auto_refresh_sec = st.selectbox(
+        "화면 자동 갱신 주기",
+        options=refresh_options,
+        format_func=lambda x: "끄기 (수동)" if x == 0 else ("10분(600초)마다 자동 갱신" if x == 600 else f"{x}초마다 자동 갱신"),
+        index=refresh_options.index(600),
+    )
+
+if gh_reload_clicked:
+    try:
+        gh_data = load_github_snapshot(gh_raw_url)
+        if not gh_data:
+            st.warning("GitHub Raw JSON URL을 먼저 입력해 주세요.")
+        else:
+            st.session_state["scanner_data"] = gh_data
+            save_json_atomic(SNAPSHOT_FILE, gh_data)
+            st.rerun()
+    except Exception as e:
+        st.error(f"GitHub 스냅샷 불러오기 실패: {e}")
+
+if clear_clicked:
+    st.session_state["scanner_data"] = {"scanned_at": "초기화됨", "seq": "-", "rows": []}
+    st.rerun()
+
+if scan_clicked:
+    clean_app = app_key.strip() if "app_key" in locals() else init_app_key
+    clean_sec = secret_key.strip() if "secret_key" in locals() else init_secret_key
+    if not clean_app or not clean_sec:
+        st.error("로컬 스캔을 위해 APP_KEY와 SECRET_KEY를 입력해 주세요.")
+    else:
+        if "save_keys_chk" in locals() and save_keys_chk:
+            save_json_atomic(LOCAL_KEYS_FILE, {"app_key": clean_app, "secret_key": clean_sec})
+        elif "save_keys_chk" in locals() and not save_keys_chk and LOCAL_KEYS_FILE.exists():
+            LOCAL_KEYS_FILE.unlink()
+
+        prog = st.progress(0.0, text="스캔 준비 중...")
+        try:
+            client = KiwoomScannerClient(
+                base_url=HTTP_BASE_URL,
+                ws_url=WS_URL,
+                app_key=clean_app,
+                secret_key=clean_sec,
+                pacing_sec=float(pacing_sec) if "pacing_sec" in locals() else API_PACING_SEC,
+            )
+            seq_val, result_rows = run_scan_once(
+                client=client,
+                condition_name=cond_name.strip() if "cond_name" in locals() else CONDITION_NAME,
+                stex_tp=stex_tp if "stex_tp" in locals() else "K",
+                period=int(period) if "period" in locals() else ENVELOPE_PERIOD,
+                percent=float(percent) if "percent" in locals() else ENVELOPE_PERCENT,
+                lookback_days=int(LOOKBACK_BREAKOUT_DAYS),
+                pacing_sec=float(pacing_sec) if "pacing_sec" in locals() else API_PACING_SEC,
+                max_items=int(max_items) if "max_items" in locals() else 0,
+                progress_bar=prog,
+            )
+            prog.empty()
+
+            new_snap = {
+                "scanned_at": now_str(),
+                "seq": seq_val,
+                "rows": result_rows,
+            }
+            st.session_state["scanner_data"] = new_snap
+            save_json_atomic(SNAPSHOT_FILE, new_snap)
+            st.rerun()
+        except Exception as e:
+            prog.empty()
+            st.error(f"실행 중 오류가 발생했습니다: {e}")
+
+with st.expander("🔑 로컬 PC 스캔용 API 키 및 조건 설정", expanded=False):
     k1, k2 = st.columns(2)
     app_key = k1.text_input(
         "APP_KEY",
@@ -468,93 +567,60 @@ with st.container(border=True):
         value=bool(init_app_key and init_secret_key),
     )
 
-snap = st.session_state["scanner_data"]
 
-btn1, btn2, status_box = st.columns([1.4, 1.4, 3.2])
-scan_clicked = btn1.button("🔍 지금 스캔 실행", type="primary", use_container_width=True)
-clear_clicked = btn2.button("🧹 저장 결과 지우기", use_container_width=True)
-
-if clear_clicked:
-    if SNAPSHOT_FILE.exists():
-        SNAPSHOT_FILE.unlink()
-    st.session_state["scanner_data"] = {"scanned_at": "초기화됨", "seq": "-", "rows": []}
-    st.rerun()
-
-status_box.info(
-    f"마지막 실행: **{snap.get('scanned_at', '-')}** | 조건 seq: **{snap.get('seq', '-')}**"
-)
-
-if scan_clicked:
-    clean_app = app_key.strip()
-    clean_sec = secret_key.strip()
-    if not clean_app or not clean_sec:
-        st.error("위의 APP_KEY와 SECRET_KEY 입력 칸을 모두 채워 주세요.")
-    else:
-        if save_keys_chk:
-            save_json_atomic(
-                LOCAL_KEYS_FILE,
-                {"app_key": clean_app, "secret_key": clean_sec},
-            )
-        elif LOCAL_KEYS_FILE.exists():
-            LOCAL_KEYS_FILE.unlink()
-
-        prog = st.progress(0.0, text="스캔 준비 중...")
+@st.fragment(run_every=auto_refresh_sec if auto_refresh_sec > 0 else None)
+def render_live_board(raw_url: str) -> None:
+    if auto_refresh_sec > 0 and raw_url.strip():
         try:
-            client = KiwoomScannerClient(
-                base_url=HTTP_BASE_URL,
-                ws_url=WS_URL,
-                app_key=clean_app,
-                secret_key=clean_sec,
-                pacing_sec=float(pacing_sec),
-            )
-            seq_val, result_rows = run_scan_once(
-                client=client,
-                condition_name=cond_name.strip(),
-                stex_tp=stex_tp,
-                period=int(period),
-                percent=float(percent),
-                lookback_days=int(LOOKBACK_BREAKOUT_DAYS),
-                pacing_sec=float(pacing_sec),
-                max_items=int(max_items),
-                progress_bar=prog,
-            )
-            prog.empty()
+            latest = load_github_snapshot(raw_url)
+            if latest and latest.get("rows"):
+                st.session_state["scanner_data"] = latest
+        except Exception:
+            pass
 
-            new_snap = {
-                "scanned_at": now_str(),
-                "seq": seq_val,
-                "rows": result_rows,
-            }
-            st.session_state["scanner_data"] = new_snap
-            save_json_atomic(SNAPSHOT_FILE, new_snap)
-            st.rerun()
-        except Exception as e:
-            prog.empty()
-            st.error(f"실행 중 오류가 발생했습니다: {e}")
+    cur_snap = st.session_state["scanner_data"]
+    st.info(f"마지막 실행: **{cur_snap.get('scanned_at', '-')}** | 조건 seq: **{cur_snap.get('seq', '-')}**")
 
-rows: list[dict[str, Any]] = snap.get("rows") or []
-passed_rows = [r for r in rows if r.get("통과")]
-above_rows = [r for r in passed_rows if "상단 상회 중" in str(r.get("상태", ""))]
-prev5_rows = [r for r in passed_rows if "상단 상회 중" not in str(r.get("상태", ""))]
-error_rows = [r for r in rows if str(r.get("상태", "")).startswith("조회오류")]
+    cur_rows: list[dict[str, Any]] = cur_snap.get("rows") or []
+    passed_rows = [r for r in cur_rows if r.get("통과")]
+    above_rows = [r for r in passed_rows if "상단 상회 중" in str(r.get("상태", ""))]
+    prev5_rows = [r for r in passed_rows if "상단 상회 중" not in str(r.get("상태", ""))]
+    error_rows = [r for r in cur_rows if str(r.get("상태", "")).startswith("조회오류")]
 
-if error_rows:
-    st.warning(f"조회오류 {len(error_rows)}건 발생 | 첫 번째 오류 내용: `{error_rows[0].get('상태')}`")
+    if error_rows:
+        st.warning(f"조회오류 {len(error_rows)}건 발생 | 첫 번째 오류 내용: `{error_rows[0].get('상태')}`")
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("조건검색 포착 종목", f"{len(rows)}개", delta=f"오류 {len(error_rows)}개" if error_rows else None)
-m2.metric("최종 통과 종목", f"{len(passed_rows)}개")
-m3.metric("현재 상단 상회 중", f"{len(above_rows)}개")
-m4.metric(f"이전 {LOOKBACK_BREAKOUT_DAYS}일 내 돌파", f"{len(prev5_rows)}개")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("조건검색 포착", f"{len(cur_rows)}개", delta=f"오류 {len(error_rows)}개" if error_rows else None)
+    m2.metric("최종 통과", f"{len(passed_rows)}개")
+    m3.metric("상단 상회 중", f"{len(above_rows)}개")
+    m4.metric(f"이전 {LOOKBACK_BREAKOUT_DAYS}일 내 돌파", f"{len(prev5_rows)}개")
 
-st.subheader("✅ 최종 통과 종목 리스트")
-if passed_rows:
-    st.dataframe(pd.DataFrame(passed_rows), use_container_width=True, hide_index=True)
-else:
-    st.write("아직 표시할 통과 종목이 없습니다.")
+    st.subheader("✅ 최종 통과 종목 리스트")
+    view_filter = st.radio(
+        "보기 필터",
+        options=["전체 통과", "상단 상회 중", f"이전 {LOOKBACK_BREAKOUT_DAYS}일 내 돌파"],
+        horizontal=True,
+        key="view_filter_radio",
+    )
 
-with st.expander("📋 조건검색 전체 종목 상세 보기", expanded=bool(error_rows)):
-    if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    if view_filter == "상단 상회 중":
+        filtered_rows = above_rows
+    elif view_filter == f"이전 {LOOKBACK_BREAKOUT_DAYS}일 내 돌파":
+        filtered_rows = prev5_rows
     else:
-        st.write("조회된 데이터가 없습니다.")
+        filtered_rows = passed_rows
+
+    if filtered_rows:
+        st.dataframe(pd.DataFrame(filtered_rows), use_container_width=True, hide_index=True)
+    else:
+        st.write("표시할 종목이 없습니다.")
+
+    with st.expander("📋 조건검색 전체 종목 상세 보기", expanded=False):
+        if cur_rows:
+            st.dataframe(pd.DataFrame(cur_rows), use_container_width=True, hide_index=True)
+        else:
+            st.write("조회된 데이터가 없습니다.")
+
+
+render_live_board(gh_raw_url)
