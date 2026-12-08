@@ -343,76 +343,21 @@ class KiwoomScannerClient:
             raise RuntimeError(f"TR({api_id}) 오류: {data}")
         return data
 
-    async def _query_single_condition_ws(
+    async def _fetch_single_condition_isolated_ws_async(
         self,
-        ws: Any,
-        matched_seq: str,
+        token: str,
         cond_name: str,
         stex_tp: str = "K",
-    ) -> Tuple[str, List[Dict[str, str]]]:
-        await ws.send(
-            json.dumps(
-                {
-                    "trnm": "CNSRREQ",
-                    "seq": str(matched_seq),
-                    "search_type": "0",
-                    "stex_tp": stex_tp,
-                    "cont_yn": "N",
-                    "next_key": "",
-                }
-            )
-        )
-
-        hits: List[Dict[str, str]] = []
-        seen: set[str] = set()
-        req_seq_norm = str(matched_seq).strip().lstrip("0") or "0"
-
-        for _ in range(30):
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=15)
-            except asyncio.TimeoutError:
-                break
-            msg = json.loads(raw)
-            if msg.get("trnm") != "CNSRREQ":
-                continue
-
-            resp_seq_raw = str(msg.get("seq", "")).strip()
-            resp_seq_norm = resp_seq_raw.lstrip("0") or "0" if resp_seq_raw != "" else req_seq_norm
-            if resp_seq_norm != req_seq_norm:
-                continue
-
-            ret_code = str(msg.get("return_code", "0"))
-            if ret_code not in ("0", ""):
-                break
-
-            rows = msg.get("data") or []
-            for r in rows:
-                if isinstance(r, dict):
-                    code = normalize_code(r.get("9001") or r.get("jmcode"))
-                    name = str(r.get("302") or "").strip()
-                else:
-                    code = normalize_code(r)
-                    name = ""
-                if code and code not in seen:
-                    seen.add(code)
-                    hits.append({"code": code, "name": name or code})
-            break
-
-        return str(matched_seq), hits
-
-    async def _fetch_multiple_conditions_ws_async(
-        self,
-        condition_names: List[str],
-        stex_tp: str = "K",
-    ) -> Dict[str, Tuple[str, List[Dict[str, str]]]]:
-        token = self.issue_token()
-        clean_targets = [c.strip() for c in condition_names if c and c.strip()]
-        results: Dict[str, Tuple[str, List[Dict[str, str]]]] = {}
-
+    ) -> Optional[Tuple[str, List[Dict[str, str]]]]:
+        """조건식 1개당 독립된 웹소켓 연결(LOGIN -> CNSRLST -> CNSRREQ)로 안전하게 조회."""
         async with websockets.connect(self.ws_url, open_timeout=15) as ws:
             await ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
 
-            cond_map: Dict[str, str] = {}
+            matched_seq: Optional[str] = None
+            req_sent = False
+            hits: List[Dict[str, str]] = []
+            seen: set[str] = set()
+
             for _ in range(30):
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=15)
@@ -430,6 +375,7 @@ class KiwoomScannerClient:
                 elif trnm == "CNSRLST":
                     if ret_code not in ("0", ""):
                         raise RuntimeError(f"조건검색 목록(CNSRLST) 실패: {msg}")
+                    cond_map: Dict[str, str] = {}
                     for item in msg.get("data") or []:
                         if isinstance(item, (list, tuple)) and len(item) >= 2:
                             cond_map[str(item[1]).strip()] = str(item[0]).strip()
@@ -438,26 +384,71 @@ class KiwoomScannerClient:
                             sq = str(item.get("seq", "")).strip()
                             if nm and sq:
                                 cond_map[nm] = sq
+
+                    matched_seq = cond_map.get(cond_name)
+                    if not matched_seq:
+                        for k, v in cond_map.items():
+                            if cond_name in k:
+                                matched_seq = v
+                                break
+
+                    if not matched_seq:
+                        return None
+
+                    if not req_sent:
+                        req_sent = True
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "trnm": "CNSRREQ",
+                                    "seq": str(matched_seq),
+                                    "search_type": "0",
+                                    "stex_tp": stex_tp,
+                                    "cont_yn": "N",
+                                    "next_key": "",
+                                }
+                            )
+                        )
+
+                elif trnm == "CNSRREQ":
+                    if ret_code not in ("0", ""):
+                        break
+                    rows = msg.get("data") or []
+                    for r in rows:
+                        if isinstance(r, dict):
+                            code = normalize_code(r.get("9001") or r.get("jmcode"))
+                            name = str(r.get("302") or "").strip()
+                        else:
+                            code = normalize_code(r)
+                            name = ""
+                        if code and code not in seen:
+                            seen.add(code)
+                            hits.append({"code": code, "name": name or code})
                     break
 
-            for cond_name in clean_targets:
-                matched_seq = cond_map.get(cond_name)
-                if not matched_seq:
-                    for k, v in cond_map.items():
-                        if cond_name in k:
-                            matched_seq = v
-                            break
+            if matched_seq is None:
+                return None
+            return str(matched_seq), hits
 
-                if not matched_seq:
-                    continue
+    async def _fetch_multiple_conditions_ws_async(
+        self,
+        condition_names: List[str],
+        stex_tp: str = "K",
+    ) -> Dict[str, Tuple[str, List[Dict[str, str]]]]:
+        token = self.issue_token()
+        clean_targets = [c.strip() for c in condition_names if c and c.strip()]
+        results: Dict[str, Tuple[str, List[Dict[str, str]]]] = {}
 
-                seq_str, hits = await self._query_single_condition_ws(
-                    ws=ws,
-                    matched_seq=matched_seq,
-                    cond_name=cond_name,
-                    stex_tp=stex_tp,
-                )
-                results[cond_name] = (seq_str, hits)
+        for idx, cond_name in enumerate(clean_targets):
+            if idx > 0:
+                await asyncio.sleep(0.5)
+            res = await self._fetch_single_condition_isolated_ws_async(
+                token=token,
+                cond_name=cond_name,
+                stex_tp=stex_tp,
+            )
+            if res is not None:
+                results[cond_name] = res
 
         return results
 
