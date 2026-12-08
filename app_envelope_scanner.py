@@ -21,7 +21,7 @@ import websockets
 # ==============================================================================
 APP_TITLE = "엔벨로프 상단·하단 통합 스캐너"
 APP_SUBTITLE = (
-    "10분 주기 스냅샷 확인 · 엔벨로프(20, 20) 상단 상회(+%) 및 하단 이탈(-%) 종목 분리 조회"
+    "10분 주기 스냅샷 확인 · 영웅문 상단·하단 조건검색 종목 전량 수집 및 상태별 조회"
 )
 
 IS_MOCK = False
@@ -389,7 +389,6 @@ class KiwoomScannerClient:
                             break
 
                 if not matched_seq:
-                    # 아직 영웅문에 해당 조건식이 없으면 건너뜀
                     continue
 
                 await ws.send(
@@ -512,7 +511,7 @@ class KiwoomScannerClient:
 
 
 # ==============================================================================
-# 4. 엔벨로프 상단·하단 동시 판별 및 스캔 실행 로직
+# 4. 엔벨로프 상단·하단 판별 및 조건검색 전량 수집 로직
 # ==============================================================================
 def evaluate_envelope_signals(
     df: pd.DataFrame,
@@ -520,11 +519,12 @@ def evaluate_envelope_signals(
     pct: float = ENVELOPE_PERCENT,
     lookback_days: int = LOOKBACK_BREAKOUT_DAYS,
 ) -> Optional[Dict[str, Any]]:
-    if df is None or df.empty or len(df) < period:
+    if df is None or df.empty:
         return None
 
     work = df.copy().sort_values("date", ascending=True).reset_index(drop=True)
-    work["ma"] = work["close"].rolling(window=period, min_periods=period).mean()
+    effective_period = min(period, len(work))
+    work["ma"] = work["close"].rolling(window=effective_period, min_periods=1).mean()
     work["upper"] = work["ma"] * (1.0 + pct / 100.0)
     work["lower"] = work["ma"] * (1.0 - pct / 100.0)
     work["upper_above"] = work["close"] > work["upper"]
@@ -534,11 +534,7 @@ def evaluate_envelope_signals(
     ]
     work["lower_broken"] = work["lower_break_type"].notna()
 
-    valid = work.dropna(subset=["ma", "upper", "lower"]).reset_index(drop=True)
-    if valid.empty:
-        return None
-
-    latest = valid.iloc[-1]
+    latest = work.iloc[-1]
     latest_close = float(latest["close"])
     latest_open = float(latest["open"])
     latest_low = float(latest["low"])
@@ -547,9 +543,8 @@ def evaluate_envelope_signals(
     latest_ma = float(latest["ma"])
     latest_date = str(latest["date"])
 
-    # 1) 상단 돌파 (+20% 위)
     upper_now = bool(latest["upper_above"])
-    prev_slice = valid.iloc[-(lookback_days + 1) : -1] if len(valid) > 1 else valid.iloc[0:0]
+    prev_slice = work.iloc[-(lookback_days + 1) : -1] if len(work) > 1 else work.iloc[0:0]
     upper_prev_days = prev_slice[prev_slice["upper_above"]]
 
     upper_recent_break = (not upper_now) and (not upper_prev_days.empty)
@@ -562,25 +557,18 @@ def evaluate_envelope_signals(
         upper_status = f"이전 {lookback_days}일 내 돌파"
         upper_break_date = str(upper_prev_days.iloc[-1]["date"])
     else:
-        upper_status = "미통과"
+        upper_status = "영웅문 상단 검색"
         upper_break_date = ""
 
     upper_gap_pct = (
         ((latest_close - latest_upper) / latest_upper) * 100.0 if latest_upper > 0 else 0.0
     )
 
-    # 2) 하단 이탈 (-20% 아래: 하단괴리 -% 구간)
     lower_now_type = latest["lower_break_type"]
     lower_now = lower_now_type is not None
     lower_prev_days = prev_slice[prev_slice["lower_broken"]]
 
-    # 이전 5일 내 이탈은 현재가가 여전히 중심선(20일선) 미만일 때만 유효 처리 (중간선 반등 종목 제외)
-    lower_recent_break = (
-        (not lower_now)
-        and (not lower_prev_days.empty)
-        and (latest_close < latest_ma)
-    )
-    lower_passed = lower_now or lower_recent_break
+    lower_recent_break = (not lower_now) and (not lower_prev_days.empty)
 
     if lower_now:
         lower_status = "하단 하회 중"
@@ -592,16 +580,15 @@ def evaluate_envelope_signals(
         lower_break_date = str(last_lower_row["date"])
         lower_break_type = str(last_lower_row["lower_break_type"])
     else:
-        lower_status = "미통과"
+        lower_status = "영웅문 하단 검색"
         lower_break_date = ""
         lower_break_type = "-"
 
-    # 하단선 대비 괴리율: 현재가가 하단선보다 아래면 마이너스(-%)로 표시됨
     lower_gap_pct = (
         ((latest_close - latest_lower) / latest_lower) * 100.0 if latest_lower > 0 else 0.0
     )
 
-    prev_close = float(valid.iloc[-2]["close"]) if len(valid) >= 2 else latest_close
+    prev_close = float(work.iloc[-2]["close"]) if len(work) >= 2 else latest_close
     change_rate = ((latest_close - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
 
     return {
@@ -625,7 +612,7 @@ def evaluate_envelope_signals(
         "lower_now": lower_now,
         "lower_recent_break": lower_recent_break,
         "lower_break_date": format_yyyymmdd(lower_break_date) if lower_break_date else "-",
-        "lower_passed": lower_passed,
+        "lower_passed": lower_now or lower_recent_break,
         "volume": int(latest["volume"]),
     }
 
@@ -633,6 +620,8 @@ def evaluate_envelope_signals(
 def build_combined_row(
     base_info: Dict[str, Any],
     ev: Dict[str, Any],
+    from_upper_cond: bool,
+    from_lower_cond: bool,
     upper_cond_count: int,
     lower_cond_count: int,
 ) -> Dict[str, Any]:
@@ -647,12 +636,14 @@ def build_combined_row(
         "최근돌파일": ev["upper_break_date"],
         "기준일": ev["latest_date"],
         "거래량": ev["volume"],
+        "_from_upper_cond": from_upper_cond,
+        "_from_lower_cond": from_lower_cond,
         "_is_now": ev["upper_now"],
         "_is_recent": ev["upper_recent_break"],
-        "_upper_passed": ev["upper_passed"],
+        "_upper_passed": from_upper_cond or ev["upper_passed"],
         "_condition_count": upper_cond_count,
         "_lower_condition_count": lower_cond_count,
-        "_lower_passed": ev["lower_passed"],
+        "_lower_passed": from_lower_cond or ev["lower_passed"],
         "_lower_status": ev["lower_status"],
         "_lower_break_type": ev["lower_break_type"],
         "_lower_open": ev["open_price"],
@@ -699,6 +690,9 @@ def run_scan_once(
         upper_stocks = upper_stocks[:max_items]
         lower_stocks = lower_stocks[:max_items]
 
+    upper_codes = {item["code"] for item in upper_stocks}
+    lower_codes = {item["code"] for item in lower_stocks}
+
     merged_stocks: List[Dict[str, str]] = []
     seen_codes: set[str] = set()
     for item in upper_stocks + lower_stocks:
@@ -715,6 +709,9 @@ def run_scan_once(
     for idx, item in enumerate(merged_stocks, start=1):
         code = item["code"]
         name = item["name"]
+        from_u = code in upper_codes
+        from_l = code in lower_codes
+
         if progress_callback:
             progress_callback(idx, total, f"{name} ({code}) 일봉 분석 중...")
         if progress_bar is not None and total > 0:
@@ -728,14 +725,47 @@ def run_scan_once(
             ev = evaluate_envelope_signals(
                 df, period=period, pct=percent, lookback_days=lookback_days
             )
-            if ev is not None and (ev["upper_passed"] or ev["lower_passed"]):
+            if ev is not None:
                 result_rows.append(
                     build_combined_row(
                         {"code": code, "name": name},
                         ev,
+                        from_upper_cond=from_u,
+                        from_lower_cond=from_l,
                         upper_cond_count=upper_cnt,
                         lower_cond_count=lower_cnt,
                     )
+                )
+            else:
+                result_rows.append(
+                    {
+                        "종목코드": code,
+                        "종목명": name,
+                        "상태": "영웅문 상단 검색" if from_u else "영웅문 하단 검색",
+                        "현재가": 0,
+                        "등락률(%)": 0.0,
+                        "상단선(20,20)": 0,
+                        "상단괴리(%)": 0.0,
+                        "최근돌파일": "-",
+                        "기준일": "-",
+                        "거래량": 0,
+                        "_from_upper_cond": from_u,
+                        "_from_lower_cond": from_l,
+                        "_is_now": False,
+                        "_is_recent": False,
+                        "_upper_passed": from_u,
+                        "_condition_count": upper_cnt,
+                        "_lower_condition_count": lower_cnt,
+                        "_lower_passed": from_l,
+                        "_lower_status": "영웅문 하단 검색",
+                        "_lower_break_type": "-",
+                        "_lower_open": 0,
+                        "_lower_price": 0,
+                        "_lower_gap_pct": 0.0,
+                        "_lower_break_date": "-",
+                        "_lower_is_now": False,
+                        "_lower_is_recent": False,
+                    }
                 )
         except Exception:
             pass
@@ -762,32 +792,32 @@ def split_upper_and_lower_rows(
         upper_cond_cnt = max(upper_cond_cnt, int(to_float(r.get("_condition_count")) or 0))
         lower_cond_cnt = max(lower_cond_cnt, int(to_float(r.get("_lower_condition_count")) or 0))
 
-        has_upper_flag = r.get("_upper_passed")
-        if has_upper_flag is True or (has_upper_flag is None and ("상단선(20,20)" in r or "상태" in r)):
-            if not str(r.get("상태", "")).startswith("하단"):
-                upper_list.append(
-                    {
-                        "종목코드": r.get("종목코드", ""),
-                        "종목명": r.get("종목명", ""),
-                        "상태": r.get("상태", ""),
-                        "현재가": r.get("현재가", 0),
-                        "등락률(%)": r.get("등락률(%)", 0),
-                        "상단선(20,20)": r.get("상단선(20,20)", 0),
-                        "상단괴리(%)": r.get("상단괴리(%)", 0),
-                        "최근돌파일": r.get("최근돌파일", "-"),
-                        "기준일": r.get("기준일", "-"),
-                        "거래량": r.get("거래량", 0),
-                        "_is_now": bool(r.get("_is_now")),
-                        "_is_recent": bool(r.get("_is_recent")),
-                    }
-                )
+        from_u = r.get("_from_upper_cond")
+        if from_u is True or (from_u is None and r.get("_upper_passed") is True):
+            upper_list.append(
+                {
+                    "종목코드": r.get("종목코드", ""),
+                    "종목명": r.get("종목명", ""),
+                    "상태": r.get("상태", "영웅문 상단 검색"),
+                    "현재가": r.get("현재가", 0),
+                    "등락률(%)": r.get("등락률(%)", 0),
+                    "상단선(20,20)": r.get("상단선(20,20)", 0),
+                    "상단괴리(%)": r.get("상단괴리(%)", 0),
+                    "최근돌파일": r.get("최근돌파일", "-"),
+                    "기준일": r.get("기준일", "-"),
+                    "거래량": r.get("거래량", 0),
+                    "_is_now": bool(r.get("_is_now")),
+                    "_is_recent": bool(r.get("_is_recent")),
+                }
+            )
 
-        if r.get("_lower_passed") is True:
+        from_l = r.get("_from_lower_cond")
+        if from_l is True or (from_l is None and r.get("_lower_passed") is True):
             lower_list.append(
                 {
                     "종목코드": r.get("종목코드", ""),
                     "종목명": r.get("종목명", ""),
-                    "상태": r.get("_lower_status", "하단 이탈"),
+                    "상태": r.get("_lower_status", "영웅문 하단 검색"),
                     "이탈기준": r.get("_lower_break_type", "-"),
                     "시가": r.get("_lower_open", 0),
                     "현재가": r.get("현재가", 0),
@@ -884,14 +914,14 @@ def render_signal_section(
     recent_cnt = sum(1 for r in rows if r.get("_is_recent"))
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("조건검색 포착", f"{condition_count}개")
-    c2.metric("최종 통과", f"{len(rows)}개")
+    c1.metric("영웅문 포착", f"{condition_count}개")
+    c2.metric("전체 불러오기", f"{len(rows)}개")
     c3.metric(now_label, f"{now_cnt}개")
     c4.metric(recent_label, f"{recent_cnt}개")
 
     filter_choice = st.radio(
         "상태 필터",
-        options=["전체 통과", now_label, recent_label],
+        options=["전체 보기", now_label, recent_label],
         horizontal=True,
         key=radio_key,
     )
@@ -1149,7 +1179,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
         )
 
         render_signal_section(
-            section_title="📈 엔벨로프 상단돌파 (+20% 상단선 상회)",
+            section_title="📈 엔벨로프 상단돌파 (영웅문 검색 종목)",
             rows=upper_rows,
             condition_count=upper_cnt,
             now_label="상단 상회 중",
@@ -1167,13 +1197,13 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 "기준일",
                 "거래량",
             ],
-            empty_msg="선택한 조건에 해당하는 엔벨로프 상단돌파 종목이 없습니다.",
+            empty_msg="상단 조건검색에서 포착된 종목이 없습니다.",
         )
 
         st.divider()
 
         render_signal_section(
-            section_title="📉 엔벨로프 하단돌파 (-20% 하단선 이탈 · 하단괴리 -%)",
+            section_title="📉 엔벨로프 하단돌파 (영웅문 검색 종목)",
             rows=lower_rows,
             condition_count=lower_cnt,
             now_label="하단 하회 중",
@@ -1193,8 +1223,28 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 "기준일",
                 "거래량",
             ],
-            empty_msg="선택한 조건에 해당하는 엔벨로프 하단돌파(-%) 종목이 없습니다. (영웅문에 '엔벨로프 하단돌파' 조건식을 저장하면 자동 연동됩니다)",
+            empty_msg="하단 조건검색에서 포착된 종목이 없습니다.",
         )
+
+        with st.expander("📋 조건검색 전체 종목 상세 보기", expanded=False):
+            if raw_rows:
+                df_all = pd.DataFrame(raw_rows)
+                all_cols = [
+                    "종목코드",
+                    "종목명",
+                    "상태",
+                    "_lower_status",
+                    "현재가",
+                    "등락률(%)",
+                    "상단괴리(%)",
+                    "_lower_gap_pct",
+                    "기준일",
+                    "거래량",
+                ]
+                keep_all = [c for c in all_cols if c in df_all.columns]
+                st.dataframe(df_all[keep_all], width="stretch", hide_index=True)
+            else:
+                st.write("상세 데이터가 없습니다.")
 
     if refresh_sec and refresh_sec > 0:
         time.sleep(refresh_sec)
