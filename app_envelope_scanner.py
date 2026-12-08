@@ -29,7 +29,7 @@ DEFAULT_GITHUB_RAW_URL = (
 )
 
 HTTP_BASE_URL = "https://api.kiwoom.com"
-WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
+WS_URL = "wss://api.kiwoom.com:10000/api/websocket"
 
 API_PACING_SEC = 0.35
 CONDITION_NAME = "엔벨로프 상단돌파"
@@ -112,7 +112,10 @@ class KiwoomScannerClient:
         if self.token:
             return self.token
         url = f"{self.base_url}/oauth2/token"
-        headers = {"Content-Type": "application/json;charset=UTF-8"}
+        headers = {
+            "Content-Type": "application/json;charset=UTF-8",
+            "api-id": "au10001",
+        }
         payload = {
             "grant_type": "client_credentials",
             "appkey": self.app_key,
@@ -120,22 +123,34 @@ class KiwoomScannerClient:
         }
         resp = requests.post(url, headers=headers, json=payload, timeout=10)
         data = resp.json()
-        if resp.status_code != 200 or "token" not in data:
+        token = data.get("token") or data.get("access_token")
+        if resp.status_code != 200 or not token:
             raise RuntimeError(f"토큰 발급 실패: {data}")
-        self.token = str(data["token"])
+        self.token = str(token)
         return self.token
+
+    def _recv_until_trnm(self, ws: websocket.WebSocket, expected_trnm: str, max_frames: int = 10) -> dict[str, Any]:
+        for _ in range(max_frames):
+            raw = ws.recv()
+            if not raw:
+                continue
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("trnm") == expected_trnm:
+                return parsed
+        return {}
 
     def get_condition_stocks(self, condition_name: str, stex_tp: str = "K") -> tuple[str, list[dict[str, str]]]:
         token = self.get_token()
         ws = websocket.create_connection(self.ws_url, timeout=15)
         try:
             ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
-            login_res = json.loads(ws.recv())
-            if str(login_res.get("return_code", "")) != "0":
+            login_res = self._recv_until_trnm(ws, "LOGIN")
+            ret_code = str(login_res.get("return_code", ""))
+            if ret_code not in ("0", ""):
                 raise RuntimeError(f"웹소켓 로그인 실패: {login_res}")
 
             ws.send(json.dumps({"trnm": "CNSRLST"}))
-            list_res = json.loads(ws.recv())
+            list_res = self._recv_until_trnm(ws, "CNSRLST")
             cond_list = list_res.get("data", [])
 
             target_seq: str | None = None
@@ -150,7 +165,7 @@ class KiwoomScannerClient:
                         break
 
             if target_seq is None:
-                raise RuntimeError(f"조건식 '{condition_name}'을(를) 찾을 수 없습니다. 목록: {cond_list}")
+                raise RuntimeError(f"조건식 '{condition_name}'을(를) 찾을 수 없습니다.")
 
             req_payload = {
                 "trnm": "CNSRREQ",
@@ -159,7 +174,7 @@ class KiwoomScannerClient:
                 "stex_tp": stex_tp,
             }
             ws.send(json.dumps(req_payload))
-            search_res = json.loads(ws.recv())
+            search_res = self._recv_until_trnm(ws, "CNSRREQ")
             raw_stocks = search_res.get("data", [])
 
             stocks: list[dict[str, str]] = []
@@ -216,7 +231,6 @@ class KiwoomScannerClient:
         if df.empty:
             return df
 
-        # 과거 -> 최신 오름차순 정렬 보장
         df = df.drop_duplicates(subset=["date"]).sort_values("date", ascending=True).reset_index(drop=True)
         return df
 
@@ -254,7 +268,6 @@ def evaluate_envelope_signals(
     t_upper = float(today["upper"])
     t_lower = float(today["lower"])
 
-    # [상단 돌파] 현재 종가가 상단선 위이거나 최근 N일 내 상단선 상회/돌파
     upper_now = (t_close > 0) and (t_close > t_upper)
     upper_recent_dates: list[str] = []
     for _, row in prev_days.iterrows():
@@ -265,7 +278,7 @@ def evaluate_envelope_signals(
             upper_recent_dates.append(str(row["date"]))
     upper_recent = (not upper_now) and (len(upper_recent_dates) > 0)
 
-    # [하단 이탈] 반드시 20% 하단선(lower)보다 '아래(<)'일 때만 판별
+    # 하단 이탈: 20% 하단선(lower)보다 아래(<)일 때만 판별
     lower_open_break = (t_open > 0) and (t_open < t_lower)
     lower_close_break = (t_close > 0) and (t_close < t_lower)
     lower_now = lower_open_break or lower_close_break
@@ -383,7 +396,6 @@ def normalize_snapshot(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     if not raw or not isinstance(raw, dict):
         return None
 
-    # auto_push_scanner.py가 저장하는 {"scanned_at", "seq", "rows"} 형태 처리
     if "rows" in raw and isinstance(raw["rows"], list):
         all_rows = raw["rows"]
         total_captured = (
@@ -405,7 +417,6 @@ def normalize_snapshot(raw: dict[str, Any] | None) -> dict[str, Any] | None:
             "all_rows": all_rows,
         }
 
-    # 기존 스냅샷 포맷 호환
     return {
         "scanned_at": raw.get("scanned_at", "-"),
         "cond_name": raw.get("cond_name", CONDITION_NAME),
