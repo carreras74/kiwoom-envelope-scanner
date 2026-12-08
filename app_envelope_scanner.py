@@ -343,6 +343,63 @@ class KiwoomScannerClient:
             raise RuntimeError(f"TR({api_id}) 오류: {data}")
         return data
 
+    async def _query_single_condition_ws(
+        self,
+        ws: Any,
+        matched_seq: str,
+        cond_name: str,
+        stex_tp: str = "K",
+    ) -> Tuple[str, List[Dict[str, str]]]:
+        await ws.send(
+            json.dumps(
+                {
+                    "trnm": "CNSRREQ",
+                    "seq": str(matched_seq),
+                    "search_type": "0",
+                    "stex_tp": stex_tp,
+                    "cont_yn": "N",
+                    "next_key": "",
+                }
+            )
+        )
+
+        hits: List[Dict[str, str]] = []
+        seen: set[str] = set()
+        req_seq_norm = str(matched_seq).strip().lstrip("0") or "0"
+
+        for _ in range(30):
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=15)
+            except asyncio.TimeoutError:
+                break
+            msg = json.loads(raw)
+            if msg.get("trnm") != "CNSRREQ":
+                continue
+
+            resp_seq_raw = str(msg.get("seq", "")).strip()
+            resp_seq_norm = resp_seq_raw.lstrip("0") or "0" if resp_seq_raw != "" else req_seq_norm
+            if resp_seq_norm != req_seq_norm:
+                continue
+
+            ret_code = str(msg.get("return_code", "0"))
+            if ret_code not in ("0", ""):
+                break
+
+            rows = msg.get("data") or []
+            for r in rows:
+                if isinstance(r, dict):
+                    code = normalize_code(r.get("9001") or r.get("jmcode"))
+                    name = str(r.get("302") or "").strip()
+                else:
+                    code = normalize_code(r)
+                    name = ""
+                if code and code not in seen:
+                    seen.add(code)
+                    hits.append({"code": code, "name": name or code})
+            break
+
+        return str(matched_seq), hits
+
     async def _fetch_multiple_conditions_ws_async(
         self,
         condition_names: List[str],
@@ -394,54 +451,13 @@ class KiwoomScannerClient:
                 if not matched_seq:
                     continue
 
-                await ws.send(
-                    json.dumps(
-                        {
-                            "trnm": "CNSRREQ",
-                            "seq": matched_seq,
-                            "search_type": "0",
-                            "stex_tp": stex_tp,
-                            "cont_yn": "N",
-                            "next_key": "",
-                        }
-                    )
+                seq_str, hits = await self._query_single_condition_ws(
+                    ws=ws,
+                    matched_seq=matched_seq,
+                    cond_name=cond_name,
+                    stex_tp=stex_tp,
                 )
-
-                hits: List[Dict[str, str]] = []
-                seen: set[str] = set()
-                got_response = False
-
-                for _ in range(30):
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=15)
-                    except asyncio.TimeoutError:
-                        break
-                    msg = json.loads(raw)
-                    if msg.get("trnm") != "CNSRREQ":
-                        continue
-                    resp_seq = str(msg.get("seq", matched_seq)).strip()
-                    if resp_seq and resp_seq != matched_seq:
-                        continue
-                    got_response = True
-                    ret_code = str(msg.get("return_code", "0"))
-                    if ret_code not in ("0", ""):
-                        break
-
-                    rows = msg.get("data") or []
-                    for r in rows:
-                        if isinstance(r, dict):
-                            code = normalize_code(r.get("9001") or r.get("jmcode"))
-                            name = str(r.get("302") or "").strip()
-                        else:
-                            code = normalize_code(r)
-                            name = ""
-                        if code and code not in seen:
-                            seen.add(code)
-                            hits.append({"code": code, "name": name or code})
-                    break
-
-                if got_response or cond_name not in results:
-                    results[cond_name] = (matched_seq, hits)
+                results[cond_name] = (seq_str, hits)
 
         return results
 
