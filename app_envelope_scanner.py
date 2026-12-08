@@ -1,1186 +1,513 @@
-from __future__ import annotations
-
-import asyncio
-import datetime
 import json
-import math
 import os
-import re
 import time
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
-
+from datetime import datetime
 import pandas as pd
 import requests
 import streamlit as st
-import websockets
+import websocket
 
-# ==============================================================================
-# 1. 상수 및 기본 설정 (auto_push_scanner.py 호환 상수 포함)
-# ==============================================================================
-APP_TITLE = "엔벨로프 상단·하단 통합 스캐너"
-APP_SUBTITLE = (
-    "10분 주기 스냅샷 확인 · 엔벨로프(20, 20) 상단 상회 및 시가·종가 기준 하단 이탈 종목"
+# ---------------------------------------------------------
+# 1. 기본 설정 및 경로
+# ---------------------------------------------------------
+st.set_page_config(
+    page_title="엔벨로프(20, 20) 상단·하단 통합 스캐너",
+    page_icon="📈",
+    layout="wide",
 )
 
-IS_MOCK = False
-REAL_BASE_URL = "https://api.kiwoom.com"
-MOCK_BASE_URL = "https://mockapi.kiwoom.com"
-HTTP_BASE_URL = MOCK_BASE_URL if IS_MOCK else REAL_BASE_URL
-WS_URL = (
-    "wss://mockapi.kiwoom.com:10000/api/websocket"
-    if IS_MOCK
-    else "wss://api.kiwoom.com:10000/api/websocket"
-)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KEYS_FILE = os.path.join(BASE_DIR, "kiwoom_local_keys.json")
+SNAPSHOT_FILE = os.path.join(BASE_DIR, "envelope_scanner_snapshot.json")
+DEFAULT_GITHUB_RAW_URL = "https://raw.githubusercontent.com/carreras74/kiwoom-envelope-scanner/main/envelope_scanner_snapshot.json"
 
-REPO_DIR = Path(__file__).resolve().parent
-SNAPSHOT_FILE = REPO_DIR / "envelope_scanner_snapshot.json"
-DEFAULT_SNAPSHOT_PATH = str(SNAPSHOT_FILE)
-LOCAL_KEYS_FILE = REPO_DIR / "kiwoom_local_keys.json"
-LOCAL_KEYS_PATH = str(LOCAL_KEYS_FILE)
-
-DEFAULT_GITHUB_SNAPSHOT_URL = (
-    "https://raw.githubusercontent.com/carreras74/kiwoom-envelope-scanner/main/"
-    "envelope_scanner_snapshot.json"
-)
-
-ENVELOPE_PERIOD = 20
-ENVELOPE_PERCENT = 20.0
-LOOKBACK_BREAKOUT_DAYS = 5
-
-DEFAULT_ENV_PERIOD = ENVELOPE_PERIOD
-DEFAULT_ENV_PCT = ENVELOPE_PERCENT
-DEFAULT_LOOKBACK_DAYS = LOOKBACK_BREAKOUT_DAYS
-DEFAULT_REFRESH_SEC = 600
-API_PACING_SEC = 0.25
-CONDITION_NAME = "엔벨로프 상단돌파"
+KIWOOM_REST_BASE = "https://api.kiwoom.com"
+KIWOOM_WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
 
 
-# ==============================================================================
-# 2. 유틸리티 함수
-# ==============================================================================
-def today_str() -> str:
-    kst = datetime.timezone(datetime.timedelta(hours=9))
-    return datetime.datetime.now(kst).strftime("%Y%m%d")
+# ---------------------------------------------------------
+# 2. 유틸리티 및 설정 로드/저장
+# ---------------------------------------------------------
+def load_local_keys():
+    if os.path.exists(KEYS_FILE):
+        try:
+            with open(KEYS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"app_key": "", "secret_key": ""}
 
 
-def now_kst_str() -> str:
-    kst = datetime.timezone(datetime.timedelta(hours=9))
-    return datetime.datetime.now(kst).strftime("%Y-%m-%d %H:%M:%S")
+def save_local_keys(app_key: str, secret_key: str):
+    with open(KEYS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"app_key": app_key, "secret_key": secret_key}, f, ensure_ascii=False, indent=2)
 
 
-def now_str() -> str:
-    return now_kst_str()
-
-
-def to_float(val: Any) -> Optional[float]:
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        f = float(val)
-        return None if (pd.isna(f) or math.isinf(f)) else f
-    s = str(val).strip().replace(",", "").replace("+", "")
-    if not s or s.lower() in {"nan", "none", "null", "-"}:
-        return None
-    s = re.sub(r"[^0-9.\-]", "", s)
-    if not s or s in {"-", ".", "-."}:
-        return None
-    try:
-        f = float(s)
-        return None if (pd.isna(f) or math.isinf(f)) else f
-    except ValueError:
-        return None
-
-
-def abs_price(val: Any) -> Optional[float]:
-    f = to_float(val)
-    return abs(f) if f is not None else None
-
-
-def normalize_code(raw: Any) -> str:
-    s = str(raw or "").strip()
-    if "_" in s:
-        s = s.split("_", 1)[0]
-    if len(s) == 7 and s[0].isalpha():
-        s = s[1:]
-    s = re.sub(r"[^0-9A-Za-z]", "", s)
-    if s.isdigit() and len(s) <= 6:
-        s = s.zfill(6)
-    return s.upper()
-
-
-def is_valid_http_url(url: str) -> bool:
-    if not url:
-        return False
-    try:
-        parsed = urlparse(url.strip())
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-    except Exception:
-        return False
-
-
-def get_base_url(env_mode: str) -> str:
-    return MOCK_BASE_URL if env_mode == "mock" else REAL_BASE_URL
-
-
-def get_ws_url(env_mode: str) -> str:
-    return (
-        "wss://mockapi.kiwoom.com:10000/api/websocket"
-        if env_mode == "mock"
-        else "wss://api.kiwoom.com:10000/api/websocket"
-    )
-
-
-def format_yyyymmdd(dt_str: str) -> str:
-    s = re.sub(r"[^0-9]", "", str(dt_str or ""))
-    if len(s) == 8:
-        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
-    return str(dt_str or "")
-
-
-def classify_lower_break_type(
-    open_p: Optional[float], close_p: Optional[float], lower_p: Optional[float]
-) -> Optional[str]:
-    if lower_p is None or lower_p <= 0:
-        return None
-    open_below = open_p is not None and open_p > 0 and open_p < lower_p
-    close_below = close_p is not None and close_p > 0 and close_p < lower_p
-    if open_below and close_below:
-        return "시가·종가 동시"
-    if open_below:
-        return "시가 이탈"
-    if close_below:
-        return "종가 이탈"
+def load_local_snapshot():
+    if os.path.exists(SNAPSHOT_FILE):
+        try:
+            with open(SNAPSHOT_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
     return None
 
 
-def load_local_keys_file(path: str = LOCAL_KEYS_PATH) -> Dict[str, Any]:
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+def fetch_github_snapshot(raw_url: str):
+    # 캐시 방지를 위해 타임스탬프 쿼리 추가
+    sep = "&" if "?" in raw_url else "?"
+    url_with_ts = f"{raw_url}{sep}t={int(time.time())}"
+    resp = requests.get(url_with_ts, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
 
 
-def save_local_keys_file(payload: Dict[str, Any], path: str = LOCAL_KEYS_PATH) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-
-
-def save_json_atomic(target_path: Path | str, payload: Any) -> None:
-    p = Path(target_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = p.with_suffix(p.suffix + ".tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, p)
-
-
-def get_secret_or_env(key: str, default: str = "") -> str:
-    try:
-        if hasattr(st, "secrets") and key in st.secrets:
-            val = str(st.secrets[key]).strip()
-            if val:
-                return val
-    except Exception:
-        pass
-    env_val = os.getenv(key, "").strip()
-    return env_val if env_val else default
-
-
-def resolve_initial_config() -> Dict[str, Any]:
-    local_keys = load_local_keys_file()
-
-    env_mode_raw = get_secret_or_env(
-        "KIWOOM_ENV", str(local_keys.get("env_mode", "real")).strip().lower()
-    )
-    env_mode = "mock" if env_mode_raw in {"mock", "모의", "모의투자"} else "real"
-
-    app_key = get_secret_or_env("KIWOOM_APP_KEY", str(local_keys.get("app_key", "")).strip())
-    secret_key = get_secret_or_env(
-        "KIWOOM_SECRET_KEY", str(local_keys.get("secret_key", "")).strip()
-    )
-    cond_seq = str(
-        get_secret_or_env("KIWOOM_COND_SEQ", str(local_keys.get("cond_seq", "0")).strip())
-    ).strip()
-
-    env_period = int(
-        to_float(
-            get_secret_or_env("ENVELOPE_PERIOD", local_keys.get("env_period", ENVELOPE_PERIOD))
-        )
-        or ENVELOPE_PERIOD
-    )
-    env_pct = float(
-        to_float(
-            get_secret_or_env("ENVELOPE_PCT", local_keys.get("env_pct", ENVELOPE_PERCENT))
-        )
-        or ENVELOPE_PERCENT
-    )
-    lookback_days = int(
-        to_float(
-            get_secret_or_env(
-                "ENVELOPE_LOOKBACK_DAYS",
-                local_keys.get("lookback_days", LOOKBACK_BREAKOUT_DAYS),
-            )
-        )
-        or LOOKBACK_BREAKOUT_DAYS
-    )
-    snapshot_url = get_secret_or_env(
-        "SNAPSHOT_JSON_URL",
-        str(local_keys.get("snapshot_url", DEFAULT_GITHUB_SNAPSHOT_URL)).strip(),
-    )
-    refresh_sec = int(
-        to_float(
-            get_secret_or_env(
-                "AUTO_REFRESH_SEC", local_keys.get("refresh_sec", DEFAULT_REFRESH_SEC)
-            )
-        )
-        or DEFAULT_REFRESH_SEC
-    )
-
-    return {
-        "env_mode": env_mode,
-        "app_key": app_key,
-        "secret_key": secret_key,
-        "cond_seq": cond_seq if cond_seq else "0",
-        "env_period": max(5, min(240, env_period)),
-        "env_pct": max(1.0, min(80.0, env_pct)),
-        "lookback_days": max(1, min(30, lookback_days)),
-        "snapshot_url": snapshot_url,
-        "refresh_sec": refresh_sec if refresh_sec in {0, 60, 180, 300, 600} else DEFAULT_REFRESH_SEC,
-        "has_local_keys": bool(app_key and secret_key),
+# ---------------------------------------------------------
+# 3. 키움 REST API & 웹소켓 연동
+# ---------------------------------------------------------
+def get_access_token(app_key: str, secret_key: str) -> str:
+    url = f"{KIWOOM_REST_BASE}/oauth2/token"
+    headers = {"Content-Type": "application/json;charset=UTF-8"}
+    payload = {
+        "grant_type": "client_credentials",
+        "appkey": app_key.strip(),
+        "secretkey": secret_key.strip(),
     }
+    resp = requests.post(url, headers=headers, json=payload, timeout=10)
+    data = resp.json()
+    if resp.status_code != 200 or "token" not in data:
+        raise RuntimeError(f"토큰 발급 실패: {data}")
+    return data["token"]
 
 
-# ==============================================================================
-# 3. 키움 REST API + WebSocket 조건검색 클라이언트
-# ==============================================================================
-class KiwoomScannerClient:
-    def __init__(
-        self,
-        app_key: str,
-        secret_key: str,
-        base_url: str = HTTP_BASE_URL,
-        ws_url: str = WS_URL,
-        env_mode: str = "real",
-        pacing_sec: float = API_PACING_SEC,
-        timeout: int = 15,
-    ) -> None:
-        self.app_key = app_key.strip()
-        self.secret_key = secret_key.strip()
-        self.env_mode = "mock" if env_mode == "mock" else "real"
-        self.base_url = (base_url or get_base_url(self.env_mode)).rstrip("/")
-        self.ws_url = ws_url or get_ws_url(self.env_mode)
-        self.pacing_sec = max(0.0, float(pacing_sec))
-        self.timeout = timeout
-        self.session = requests.Session()
-        self.access_token: Optional[str] = None
-        self.token_expires_at: float = 0.0
-        self._last_req_ts: float = 0.0
+def get_condition_stocks_ws(token: str, cond_name: str):
+    """웹소켓을 통해 조건검색 목록을 조회하고 해당 조건식의 종목 리스트를 반환"""
+    ws = websocket.create_connection(KIWOOM_WS_URL, timeout=15)
+    try:
+        # 1) 로그인
+        ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
+        login_res = json.loads(ws.recv())
+        if str(login_res.get("return_code", "")) != "0":
+            raise RuntimeError(f"웹소켓 로그인 실패: {login_res}")
 
-    def _pace(self) -> None:
-        if self.pacing_sec <= 0:
-            return
-        elapsed = time.monotonic() - self._last_req_ts
-        if elapsed < self.pacing_sec:
-            time.sleep(self.pacing_sec - elapsed)
-        self._last_req_ts = time.monotonic()
+        # 2) 조건식 목록 조회
+        ws.send(json.dumps({"trnm": "CNSRLST"}))
+        list_res = json.loads(ws.recv())
+        cond_list = list_res.get("data", [])
+        target_seq = None
+        for item in cond_list:
+            # item 예시: ["0", "엔벨로프 상단돌파"] 또는 dict
+            if isinstance(item, list) and len(item) >= 2:
+                if item[1].strip() == cond_name.strip():
+                    target_seq = str(item[0])
+                    break
+            elif isinstance(item, dict):
+                if item.get("cond_nm", "").strip() == cond_name.strip():
+                    target_seq = str(item.get("seq", ""))
+                    break
 
-    def issue_token(self, force: bool = False) -> str:
-        now_ts = time.time()
-        if not force and self.access_token and now_ts < (self.token_expires_at - 300):
-            return self.access_token
+        if target_seq is None:
+            raise RuntimeError(f"조건식 '{cond_name}'을(를) 찾을 수 없습니다. 목록: {cond_list}")
 
-        if not self.app_key or not self.secret_key:
-            raise RuntimeError("APP_KEY 또는 SECRET_KEY가 입력되지 않았습니다.")
-
-        self._pace()
-        url = f"{self.base_url}/oauth2/token"
-        headers = {
-            "Content-Type": "application/json;charset=UTF-8",
-            "api-id": "au10001",
+        # 3) 조건검색 실행 (일반 조회: search_type="0")
+        req_payload = {
+            "trnm": "CNSRREQ",
+            "seq": target_seq,
+            "search_type": "0",
+            "stex_tp": "K",
         }
-        payload = {
-            "grant_type": "client_credentials",
-            "appkey": self.app_key,
-            "secretkey": self.secret_key,
-        }
-        resp = self.session.post(url, headers=headers, json=payload, timeout=self.timeout)
-        resp.raise_for_status()
-        data = resp.json()
-        token = data.get("token") or data.get("access_token")
-        if not token:
-            raise RuntimeError(f"토큰 발급 실패: {data}")
-        self.access_token = str(token).replace("Bearer ", "").strip()
-        self.token_expires_at = now_ts + (23 * 3600)
-        return self.access_token
+        ws.send(json.dumps(req_payload))
+        search_res = json.loads(ws.recv())
+        raw_stocks = search_res.get("data", [])
 
-    def post_tr(self, endpoint: str, api_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-        token = self.issue_token()
-        self._pace()
-        url = f"{self.base_url}{endpoint}"
-        headers = {
-            "Content-Type": "application/json;charset=UTF-8",
-            "authorization": f"Bearer {token}",
-            "cont-yn": "N",
-            "next-key": "",
-            "api-id": api_id,
-        }
-        resp = self.session.post(url, headers=headers, json=body, timeout=self.timeout)
-        resp.raise_for_status()
-        data = resp.json()
-        if str(data.get("return_code", "0")) not in ("0", ""):
-            raise RuntimeError(f"TR({api_id}) 오류: {data}")
-        return data
+        stocks = []
+        for row in raw_stocks:
+            if isinstance(row, dict):
+                code = str(row.get("stk_cd", row.get("code", ""))).replace("A", "").strip()
+                name = str(row.get("stk_nm", row.get("name", ""))).strip()
+                if code:
+                    stocks.append({"code": code, "name": name})
+            elif isinstance(row, list) and len(row) >= 2:
+                code = str(row[0]).replace("A", "").strip()
+                name = str(row[1]).strip()
+                if code:
+                    stocks.append({"code": code, "name": name})
 
-    async def _fetch_condition_hits_ws_async(
-        self,
-        condition_name: str,
-        stex_tp: str = "K",
-        seq_override: Optional[str] = None,
-    ) -> Tuple[str, List[Dict[str, str]]]:
-        token = self.issue_token()
+        return target_seq, stocks
+    finally:
+        ws.close()
 
-        async with websockets.connect(self.ws_url, open_timeout=10) as ws:
-            await ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
 
-            target_seq: Optional[str] = (
-                str(seq_override).strip() if (seq_override and str(seq_override).strip()) else None
-            )
-            logged_in = False
-            cnsrlst_sent = False
-            cnsrreq_sent = False
+def fetch_daily_chart(token: str, stk_cd: str, base_dt: str) -> pd.DataFrame:
+    """일봉 차트 조회(ka10081) 후 날짜 오름차순(과거 -> 최신) 정렬 반환"""
+    url = f"{KIWOOM_REST_BASE}/api/dostk/chart"
+    headers = {
+        "Content-Type": "application/json;charset=UTF-8",
+        "authorization": f"Bearer {token}",
+        "api-id": "ka10081",
+    }
+    payload = {
+        "stk_cd": stk_cd,
+        "base_dt": base_dt,
+        "upd_stkpc_tp": "1",  # 수정주가 반영
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=10)
+    data = resp.json()
+    rows = data.get("stk_dt_pole_chart_qry", [])
+    if not rows:
+        return pd.DataFrame()
 
-            for _ in range(20):
-                raw = await asyncio.wait_for(ws.recv(), timeout=10)
-                msg = json.loads(raw)
-                trnm = msg.get("trnm")
-                ret_code = str(msg.get("return_code", "0"))
+    parsed = []
+    for r in rows:
+        dt_str = str(r.get("dt", "")).strip()
+        if not dt_str:
+            continue
+        parsed.append({
+            "date": dt_str,
+            "open": abs(float(r.get("open_pric", 0))),
+            "high": abs(float(r.get("high_pric", 0))),
+            "low": abs(float(r.get("low_pric", 0))),
+            "close": abs(float(r.get("cur_prc", 0))),
+            "volume": abs(int(float(r.get("trde_qty", 0)))),
+        })
 
-                if trnm == "LOGIN":
-                    if ret_code not in ("0", ""):
-                        raise RuntimeError(f"웹소켓 LOGIN 실패: {msg}")
-                    logged_in = True
-                    if target_seq and not cnsrreq_sent:
-                        cnsrreq_sent = True
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "trnm": "CNSRREQ",
-                                    "seq": target_seq,
-                                    "search_type": "0",
-                                    "stex_tp": stex_tp,
-                                    "cont_yn": "N",
-                                    "next_key": "",
-                                }
-                            )
-                        )
-                    elif not cnsrlst_sent:
-                        cnsrlst_sent = True
-                        await ws.send(json.dumps({"trnm": "CNSRLST"}))
-
-                elif trnm == "CNSRLST":
-                    if ret_code not in ("0", ""):
-                        raise RuntimeError(f"조건검색 목록(CNSRLST) 실패: {msg}")
-                    available: List[str] = []
-                    matched_seq: Optional[str] = None
-                    for item in msg.get("data") or []:
-                        if isinstance(item, (list, tuple)) and len(item) >= 2:
-                            seq_val, name_val = str(item[0]).strip(), str(item[1]).strip()
-                        elif isinstance(item, dict):
-                            seq_val = str(item.get("seq", "")).strip()
-                            name_val = str(item.get("name", "")).strip()
-                        else:
-                            continue
-                        available.append(f"{name_val}(seq={seq_val})")
-                        if name_val == condition_name and not matched_seq:
-                            matched_seq = seq_val
-
-                    if not matched_seq and condition_name:
-                        for item in msg.get("data") or []:
-                            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                                seq_val, name_val = str(item[0]).strip(), str(item[1]).strip()
-                            elif isinstance(item, dict):
-                                seq_val = str(item.get("seq", "")).strip()
-                                name_val = str(item.get("name", "")).strip()
-                            else:
-                                continue
-                            if condition_name in name_val:
-                                matched_seq = seq_val
-                                break
-
-                    if not matched_seq:
-                        raise RuntimeError(
-                            f"조건검색명 '{condition_name}'을 찾지 못했습니다. "
-                            f"총 {len(available)}개 중 일치 항목 없음"
-                        )
-
-                    target_seq = matched_seq
-                    if not cnsrreq_sent:
-                        cnsrreq_sent = True
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "trnm": "CNSRREQ",
-                                    "seq": target_seq,
-                                    "search_type": "0",
-                                    "stex_tp": stex_tp,
-                                    "cont_yn": "N",
-                                    "next_key": "",
-                                }
-                            )
-                        )
-
-                elif trnm == "CNSRREQ":
-                    if ret_code not in ("0", ""):
-                        raise RuntimeError(f"조건검색 요청(CNSRREQ) 오류: {msg}")
-                    rows = msg.get("data") or []
-                    hits: List[Dict[str, str]] = []
-                    seen: set[str] = set()
-                    for r in rows:
-                        if isinstance(r, dict):
-                            code = normalize_code(r.get("9001") or r.get("jmcode"))
-                            name = str(r.get("302") or "").strip()
-                        else:
-                            code = normalize_code(r)
-                            name = ""
-                        if code and code not in seen:
-                            seen.add(code)
-                            hits.append({"code": code, "name": name or code})
-                    return target_seq or "", hits
-
-            if not logged_in:
-                raise RuntimeError("웹소켓 LOGIN 응답이 수신되지 않았습니다.")
-            raise RuntimeError("웹소켓 조건검색 응답 대기 시간 초과")
-
-    def get_condition_hits(
-        self,
-        condition_name: str = CONDITION_NAME,
-        stex_tp: str = "K",
-        seq_override: Optional[str] = None,
-    ) -> Tuple[str, List[Dict[str, str]]]:
-        return asyncio.run(
-            self._fetch_condition_hits_ws_async(
-                condition_name=condition_name,
-                stex_tp=stex_tp,
-                seq_override=seq_override,
-            )
-        )
-
-    def fetch_condition_stocks(
-        self,
-        seq: str = "0",
-        stex_tp: str = "K",
-        condition_name: str = CONDITION_NAME,
-    ) -> List[Dict[str, str]]:
-        _, hits = self.get_condition_hits(
-            condition_name=condition_name,
-            stex_tp=stex_tp,
-            seq_override=seq if seq else None,
-        )
-        return hits
-
-    def get_daily_chart(self, stk_cd: str, base_dt: Optional[str] = None) -> List[Dict[str, Any]]:
-        """주식일봉차트조회요청 (ka10081) -> 일자 오름차순 정렬"""
-        data = self.post_tr(
-            endpoint="/api/dostk/chart",
-            api_id="ka10081",
-            body={
-                "stk_cd": normalize_code(stk_cd),
-                "base_dt": base_dt or today_str(),
-                "upd_stkpc_tp": "1",
-            },
-        )
-        rows = data.get("stk_dt_pole_chart_qry") or []
-        valid_rows = [r for r in rows if isinstance(r, dict)]
-        valid_rows.sort(key=lambda r: str(r.get("dt", "")))
-        return valid_rows
-
-    def fetch_daily_candles(self, stk_cd: str, base_dt: Optional[str] = None) -> pd.DataFrame:
-        valid_rows = self.get_daily_chart(stk_cd=stk_cd, base_dt=base_dt)
-        if not valid_rows:
-            return pd.DataFrame()
-
-        records: List[Dict[str, Any]] = []
-        for r in valid_rows:
-            dt_digits = re.sub(r"[^0-9]", "", str(r.get("dt", "")).strip())
-            open_p = abs_price(r.get("open_pric"))
-            high_p = abs_price(r.get("high_pric"))
-            low_p = abs_price(r.get("low_pric"))
-            close_p = abs_price(r.get("cur_prc") or r.get("close_pric"))
-            vol = to_float(r.get("trde_qty"))
-
-            if dt_digits and close_p is not None and close_p > 0:
-                records.append(
-                    {
-                        "date": dt_digits,
-                        "open": open_p if (open_p is not None and open_p > 0) else close_p,
-                        "high": high_p if (high_p is not None and high_p > 0) else close_p,
-                        "low": low_p if (low_p is not None and low_p > 0) else close_p,
-                        "close": close_p,
-                        "volume": vol if vol is not None else 0.0,
-                    }
-                )
-
-        if not records:
-            return pd.DataFrame()
-
-        df = pd.DataFrame(records)
-        df = df.drop_duplicates(subset=["date"], keep="last")
-        df = df.sort_values("date", ascending=True).reset_index(drop=True)
+    df = pd.DataFrame(parsed)
+    if df.empty:
         return df
 
+    # 핵심: 반드시 과거 날짜가 위, 최신 날짜가 맨 아래(iloc[-1])로 오도록 오름차순 정렬
+    df = df.drop_duplicates(subset=["date"]).sort_values("date", ascending=True).reset_index(drop=True)
+    return df
 
-# ==============================================================================
-# 4. 엔벨로프 상단·하단 동시 판별 및 스캔 실행 로직
-# ==============================================================================
-def evaluate_envelope_signals(
-    df: pd.DataFrame,
-    period: int = ENVELOPE_PERIOD,
-    pct: float = ENVELOPE_PERCENT,
-    lookback_days: int = LOOKBACK_BREAKOUT_DAYS,
-) -> Optional[Dict[str, Any]]:
-    if df is None or df.empty or len(df) < period:
+
+# ---------------------------------------------------------
+# 4. 엔벨로프(20, 20) 상단·하단 핵심 판별 로직
+# ---------------------------------------------------------
+def evaluate_envelope_signals(df: pd.DataFrame, period: int = 20, percent: float = 20.0, lookback: int = 5):
+    """
+    - 상단선 = MA(period) * (1 + percent / 100)
+    - 하단선 = MA(period) * (1 - percent / 100)
+    """
+    if df is None or len(df) < period + lookback:
         return None
 
-    work = df.copy().sort_values("date", ascending=True).reset_index(drop=True)
-    work["ma"] = work["close"].rolling(window=period, min_periods=period).mean()
-    work["upper"] = work["ma"] * (1.0 + pct / 100.0)
-    work["lower"] = work["ma"] * (1.0 - pct / 100.0)
-    work["upper_above"] = work["close"] > work["upper"]
-    work["lower_break_type"] = [
-        classify_lower_break_type(o, c, l)
-        for o, c, l in zip(work["open"], work["close"], work["lower"])
-    ]
-    work["lower_broken"] = work["lower_break_type"].notna()
+    df = df.copy()
+    df["ma"] = df["close"].rolling(window=period).mean()
+    df["upper"] = df["ma"] * (1.0 + percent / 100.0)
+    df["lower"] = df["ma"] * (1.0 - percent / 100.0)
 
-    valid = work.dropna(subset=["ma", "upper", "lower"]).reset_index(drop=True)
-    if valid.empty:
+    valid = df.dropna(subset=["ma", "upper", "lower"]).reset_index(drop=True)
+    if len(valid) < lookback + 1:
         return None
 
-    latest = valid.iloc[-1]
-    latest_close = float(latest["close"])
-    latest_open = float(latest["open"])
-    latest_low = float(latest["low"])
-    latest_upper = float(latest["upper"])
-    latest_lower = float(latest["lower"])
-    latest_ma = float(latest["ma"])
-    latest_date = str(latest["date"])
+    today = valid.iloc[-1]
+    prev_days = valid.iloc[-(lookback + 1):-1]  # 직전 5거래일
 
-    upper_now = bool(latest["upper_above"])
-    prev_slice = valid.iloc[-(lookback_days + 1) : -1] if len(valid) > 1 else valid.iloc[0:0]
-    upper_prev_days = prev_slice[prev_slice["upper_above"]]
+    t_date = today["date"]
+    t_open = float(today["open"])
+    t_high = float(today["high"])
+    t_low = float(today["low"])
+    t_close = float(today["close"])
+    t_ma = float(today["ma"])
+    t_upper = float(today["upper"])
+    t_lower = float(today["lower"])
 
-    upper_recent_break = (not upper_now) and (not upper_prev_days.empty)
-    upper_passed = upper_now or upper_recent_break
+    # [A] 상단 돌파 판별 (종가가 상단선 위에 있거나, 최근 5일 내 상단 돌파)
+    upper_now = t_close > t_upper
+    upper_recent_dates = []
+    for _, row in prev_days.iterrows():
+        if float(row["close"]) > float(row["upper"]) or float(row["high"]) > float(row["upper"]):
+            upper_recent_dates.append(row["date"])
+    upper_recent = (not upper_now) and (len(upper_recent_dates) > 0)
 
-    if upper_now:
-        upper_status = "상단 상회 중"
-        upper_break_date = latest_date
-    elif upper_recent_break:
-        upper_status = f"이전 {lookback_days}일 내 돌파"
-        upper_break_date = str(upper_prev_days.iloc[-1]["date"])
+    # [B] 하단 이탈 판별 (시가 또는 종가가 20% 하단선보다 '아래(<)'일 때만)
+    lower_open_break = (t_open > 0) and (t_open < t_lower)
+    lower_close_break = (t_close > 0) and (t_close < t_lower)
+    lower_now = lower_open_break or lower_close_break
+
+    lower_recent_dates = []
+    for _, row in prev_days.iterrows():
+        r_open = float(row["open"])
+        r_close = float(row["close"])
+        r_lower = float(row["lower"])
+        if (r_open > 0 and r_open < r_lower) or (r_close > 0 and r_close < r_lower):
+            lower_recent_dates.append(row["date"])
+    lower_recent = (not lower_now) and (len(lower_recent_dates) > 0)
+
+    # 하단 이탈 세부 사유
+    if lower_open_break and lower_close_break:
+        lower_reason = "시가·종가 모두 하회"
+    elif lower_open_break:
+        lower_reason = "시가 하회"
+    elif lower_close_break:
+        lower_reason = "종가 하회"
+    elif lower_recent:
+        lower_reason = f"최근 5일 내 하회({lower_recent_dates[-1]})"
     else:
-        upper_status = "미통과"
-        upper_break_date = ""
+        lower_reason = "-"
 
-    upper_gap_pct = (
-        ((latest_close - latest_upper) / latest_upper) * 100.0 if latest_upper > 0 else 0.0
-    )
-
-    lower_now_type = latest["lower_break_type"]
-    lower_now = lower_now_type is not None
-    lower_prev_days = prev_slice[prev_slice["lower_broken"]]
-
-    lower_recent_break = (not lower_now) and (not lower_prev_days.empty)
-    lower_passed = lower_now or lower_recent_break
-
-    if lower_now:
-        lower_status = "하단 하회 중"
-        lower_break_date = latest_date
-        lower_break_type = str(lower_now_type)
-    elif lower_recent_break:
-        lower_status = f"이전 {lookback_days}일 내 이탈"
-        last_lower_row = lower_prev_days.iloc[-1]
-        lower_break_date = str(last_lower_row["date"])
-        lower_break_type = str(last_lower_row["lower_break_type"])
-    else:
-        lower_status = "미통과"
-        lower_break_date = ""
-        lower_break_type = "-"
-
-    lower_gap_pct = (
-        ((latest_close - latest_lower) / latest_lower) * 100.0 if latest_lower > 0 else 0.0
-    )
-
-    prev_close = float(valid.iloc[-2]["close"]) if len(valid) >= 2 else latest_close
-    change_rate = ((latest_close - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+    # 이격도 계산 (%)
+    upper_diff_pct = ((t_close - t_upper) / t_upper * 100.0) if t_upper > 0 else 0.0
+    lower_diff_pct = ((t_close - t_lower) / t_lower * 100.0) if t_lower > 0 else 0.0  # 음수일수록 하단선 아래
 
     return {
-        "latest_date": format_yyyymmdd(latest_date),
-        "open_price": round(latest_open, 2),
-        "low_price": round(latest_low, 2),
-        "close_price": round(latest_close, 2),
-        "change_rate": round(change_rate, 2),
-        "ma20": round(latest_ma, 2),
-        "upper_price": round(latest_upper, 2),
-        "upper_gap_pct": round(upper_gap_pct, 2),
-        "upper_status": upper_status,
+        "date": t_date,
+        "open": int(t_open),
+        "high": int(t_high),
+        "low": int(t_low),
+        "close": int(t_close),
+        "ma": round(t_ma, 1),
+        "upper": round(t_upper, 1),
+        "lower": round(t_lower, 1),
+        "upper_diff_pct": round(upper_diff_pct, 2),
+        "lower_diff_pct": round(lower_diff_pct, 2),
+        # 상단 플래그
+        "upper_passed": upper_now or upper_recent,
         "upper_now": upper_now,
-        "upper_recent_break": upper_recent_break,
-        "upper_break_date": format_yyyymmdd(upper_break_date) if upper_break_date else "-",
-        "upper_passed": upper_passed,
-        "lower_price": round(latest_lower, 2),
-        "lower_gap_pct": round(lower_gap_pct, 2),
-        "lower_break_type": lower_break_type,
-        "lower_status": lower_status,
+        "upper_recent": upper_recent,
+        "upper_status": "상단 상회 중" if upper_now else (f"5일 내 돌파({upper_recent_dates[-1]})" if upper_recent else "미해당"),
+        # 하단 플래그
+        "lower_passed": lower_now or lower_recent,
         "lower_now": lower_now,
-        "lower_recent_break": lower_recent_break,
-        "lower_break_date": format_yyyymmdd(lower_break_date) if lower_break_date else "-",
-        "lower_passed": lower_passed,
-        "volume": int(latest["volume"]),
+        "lower_recent": lower_recent,
+        "lower_reason": lower_reason,
+        "lower_status": "하단 하회 중" if lower_now else (f"5일 내 이탈({lower_recent_dates[-1]})" if lower_recent else "미해당"),
     }
 
 
-def build_combined_row(
-    base_info: Dict[str, Any], ev: Dict[str, Any], condition_count: int
-) -> Dict[str, Any]:
-    return {
-        "종목코드": base_info["code"],
-        "종목명": base_info["name"],
-        "상태": ev["upper_status"],
-        "현재가": ev["close_price"],
-        "등락률(%)": ev["change_rate"],
-        "상단선(20,20)": ev["upper_price"],
-        "상단괴리(%)": ev["upper_gap_pct"],
-        "최근돌파일": ev["upper_break_date"],
-        "기준일": ev["latest_date"],
-        "거래량": ev["volume"],
-        "_is_now": ev["upper_now"],
-        "_is_recent": ev["upper_recent_break"],
-        "_upper_passed": ev["upper_passed"],
-        "_condition_count": condition_count,
-        "_lower_passed": ev["lower_passed"],
-        "_lower_status": ev["lower_status"],
-        "_lower_break_type": ev["lower_break_type"],
-        "_lower_price": ev["lower_price"],
-        "_lower_gap_pct": ev["lower_gap_pct"],
-        "_lower_break_date": ev["lower_break_date"],
-        "_lower_is_now": ev["lower_now"],
-        "_lower_is_recent": ev["lower_recent_break"],
-    }
+def run_full_scan(app_key: str, secret_key: str, cond_name: str, period: int, percent: float, sleep_sec: float):
+    token = get_access_token(app_key, secret_key)
+    seq, stocks = get_condition_stocks_ws(token, cond_name)
+    today_str = datetime.now().strftime("%Y%m%d")
 
+    all_results = []
+    upper_rows = []
+    lower_rows = []
 
-def run_scan_once(
-    client: KiwoomScannerClient,
-    condition_name: str = CONDITION_NAME,
-    stex_tp: str = "K",
-    period: int = ENVELOPE_PERIOD,
-    percent: float = ENVELOPE_PERCENT,
-    lookback_days: int = LOOKBACK_BREAKOUT_DAYS,
-    pacing_sec: float = API_PACING_SEC,
-    max_items: int = 0,
-    progress_bar: Any = None,
-    cond_seq_override: Optional[str] = None,
-    progress_callback: Optional[Callable[[int, int, str], None]] = None,
-) -> Tuple[str, List[Dict[str, Any]]]:
-    client.issue_token(force=False)
-    seq_val, cond_stocks = client.get_condition_hits(
-        condition_name=condition_name,
-        stex_tp=stex_tp,
-        seq_override=None,
-    )
-    if max_items and max_items > 0:
-        cond_stocks = cond_stocks[:max_items]
+    progress = st.progress(0, text="종목별 일봉 데이터 분석 중...")
+    total = len(stocks)
 
-    total = len(cond_stocks)
-    result_rows: List[Dict[str, Any]] = []
-
-    for idx, item in enumerate(cond_stocks, start=1):
+    for idx, item in enumerate(stocks):
         code = item["code"]
         name = item["name"]
-        if progress_callback:
-            progress_callback(idx, total, f"{name} ({code}) 일봉 분석 중...")
-        if progress_bar is not None and total > 0:
-            try:
-                progress_bar.progress(min(1.0, idx / total))
-            except Exception:
-                pass
+        progress.progress((idx + 1) / max(total, 1), text=f"({idx + 1}/{total}) {name} ({code}) 분석 중...")
 
         try:
-            df = client.fetch_daily_candles(code)
-            ev = evaluate_envelope_signals(
-                df, period=period, pct=percent, lookback_days=lookback_days
-            )
-            if ev is not None and (ev["upper_passed"] or ev["lower_passed"]):
-                result_rows.append(
-                    build_combined_row({"code": code, "name": name}, ev, condition_count=total)
-                )
+            df = fetch_daily_chart(token, code, today_str)
+            sig = evaluate_envelope_signals(df, period=period, percent=percent, lookback=5)
+            if sig:
+                row_data = {"종목코드": code, "종목명": name, **sig}
+                all_results.append(row_data)
+                if sig["upper_passed"]:
+                    upper_rows.append(row_data)
+                if sig["lower_passed"]:
+                    lower_rows.append(row_data)
         except Exception:
             pass
 
-        delay = pacing_sec if pacing_sec > 0 else client.pacing_sec
-        if delay > 0 and idx < total:
-            time.sleep(delay)
+        if sleep_sec > 0:
+            time.sleep(sleep_sec)
 
-    return seq_val, result_rows
+    progress.empty()
 
+    snapshot = {
+        "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "cond_name": cond_name,
+        "cond_seq": seq,
+        "period": period,
+        "percent": percent,
+        "total_captured": total,
+        "upper_rows": upper_rows,
+        "lower_rows": lower_rows,
+        "all_rows": all_results,
+    }
 
-def split_upper_and_lower_rows(
-    raw_rows: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    upper_list: List[Dict[str, Any]] = []
-    lower_list: List[Dict[str, Any]] = []
-    cond_cnt = 0
+    with open(SNAPSHOT_FILE, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f, ensure_ascii=False, indent=2)
 
-    for r in raw_rows or []:
-        if not isinstance(r, dict):
-            continue
-        cond_cnt = max(cond_cnt, int(to_float(r.get("_condition_count")) or 0))
-
-        has_upper_flag = r.get("_upper_passed")
-        if has_upper_flag is True or (has_upper_flag is None and ("상단선(20,20)" in r or "상태" in r)):
-            if not str(r.get("상태", "")).startswith("하단"):
-                upper_list.append(
-                    {
-                        "종목코드": r.get("종목코드", ""),
-                        "종목명": r.get("종목명", ""),
-                        "상태": r.get("상태", ""),
-                        "현재가": r.get("현재가", 0),
-                        "등락률(%)": r.get("등락률(%)", 0),
-                        "상단선(20,20)": r.get("상단선(20,20)", 0),
-                        "상단괴리(%)": r.get("상단괴리(%)", 0),
-                        "최근돌파일": r.get("최근돌파일", "-"),
-                        "기준일": r.get("기준일", "-"),
-                        "거래량": r.get("거래량", 0),
-                        "_is_now": bool(r.get("_is_now")),
-                        "_is_recent": bool(r.get("_is_recent")),
-                    }
-                )
-
-        if r.get("_lower_passed") is True:
-            lower_list.append(
-                {
-                    "종목코드": r.get("종목코드", ""),
-                    "종목명": r.get("종목명", ""),
-                    "상태": r.get("_lower_status", "하단 이탈"),
-                    "이탈기준": r.get("_lower_break_type", "-"),
-                    "현재가": r.get("현재가", 0),
-                    "등락률(%)": r.get("등락률(%)", 0),
-                    "하단선(20,20)": r.get("_lower_price", 0),
-                    "하단괴리(%)": r.get("_lower_gap_pct", 0),
-                    "최근이탈일": r.get("_lower_break_date", "-"),
-                    "기준일": r.get("기준일", "-"),
-                    "거래량": r.get("거래량", 0),
-                    "_is_now": bool(r.get("_lower_is_now")),
-                    "_is_recent": bool(r.get("_lower_is_recent")),
-                }
-            )
-
-    upper_list.sort(
-        key=lambda x: (
-            0 if x.get("_is_now") else (1 if x.get("_is_recent") else 2),
-            -(to_float(x.get("상단괴리(%)")) or -999.0),
-        )
-    )
-    lower_list.sort(
-        key=lambda x: (
-            0 if x.get("_is_now") else (1 if x.get("_is_recent") else 2),
-            (to_float(x.get("하단괴리(%)")) or 999.0),
-        )
-    )
-    return upper_list, lower_list, cond_cnt
+    return snapshot
 
 
-# ==============================================================================
-# 5. 스냅샷 로드
-# ==============================================================================
-def _is_valid_snapshot(data: Any) -> bool:
-    return isinstance(data, dict) and isinstance(data.get("rows"), list)
+# ---------------------------------------------------------
+# 5. 세션 상태 초기화
+# ---------------------------------------------------------
+if "snapshot" not in st.session_state:
+    st.session_state["snapshot"] = load_local_snapshot()
+if "last_error" not in st.session_state:
+    st.session_state["last_error"] = None
 
 
-def load_snapshot_from_local(path: str = DEFAULT_SNAPSHOT_PATH) -> Optional[Dict[str, Any]]:
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if _is_valid_snapshot(data) else None
-    except Exception:
-        return None
+# ---------------------------------------------------------
+# 6. 메인 UI 렌더링
+# ---------------------------------------------------------
+st.title("📈 엔벨로프(20, 20) 상단·하단 통합 스캐너")
+st.caption("10분 주기 스냅샷 확인 · 상단선(+20%) 상회 및 하단선(-20%) 시가·종가 하회 이탈 종목 분리 조회")
 
+col_btn1, col_btn2, col_btn3 = st.columns([1.2, 1.2, 1])
 
-def load_snapshot_from_url(url: str, timeout: int = 10) -> Optional[Dict[str, Any]]:
-    if not is_valid_http_url(url):
-        return None
-    sep = "&" if "?" in url else "?"
-    bust_url = f"{url}{sep}_t={int(time.time())}"
-    resp = requests.get(bust_url, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
-    return data if _is_valid_snapshot(data) else None
+with col_btn1:
+    run_local_btn = st.button("🔍 지금 스캔 실행 (로컬 PC 전용)", use_container_width=True, type="primary")
+with col_btn2:
+    fetch_gh_btn = st.button("☁️ GitHub 최신 결과 불러오기 (패드용)", use_container_width=True)
+with col_btn3:
+    clear_btn = st.button("🧹 화면·오류 초기화", use_container_width=True)
 
+if clear_btn:
+    st.session_state["last_error"] = None
+    st.rerun()
 
-def load_initial_snapshot(snapshot_url: str) -> Optional[Dict[str, Any]]:
-    if is_valid_http_url(snapshot_url):
-        try:
-            remote = load_snapshot_from_url(snapshot_url)
-            if remote:
-                return remote
-        except Exception:
-            pass
-    return load_snapshot_from_local(DEFAULT_SNAPSHOT_PATH)
+with st.expander("☁️ GitHub 스냅샷 URL 및 자동 새로고침 설정", expanded=False):
+    gh_url = st.text_input("GitHub Raw JSON URL", value=DEFAULT_GITHUB_RAW_URL)
+    auto_refresh = st.selectbox("화면 자동 갱신 주기", ["끄기 (수동)", "1분마다", "5분마다", "10분마다"], index=0)
 
-
-# ==============================================================================
-# 6. Streamlit UI 렌더링
-# ==============================================================================
-def _clean_display_df(rows: List[Dict[str, Any]], columns: List[str]) -> pd.DataFrame:
-    if not rows:
-        return pd.DataFrame(columns=columns)
-    df = pd.DataFrame(rows)
-    keep_cols = [c for c in columns if c in df.columns]
-    return df[keep_cols]
-
-
-def render_signal_section(
-    section_title: str,
-    rows: List[Dict[str, Any]],
-    condition_count: int,
-    now_label: str,
-    recent_label: str,
-    radio_key: str,
-    columns: List[str],
-    empty_msg: str,
-) -> None:
-    st.subheader(section_title)
-
-    now_cnt = sum(1 for r in rows if r.get("_is_now"))
-    recent_cnt = sum(1 for r in rows if r.get("_is_recent"))
-
+with st.expander("🔑 로컬 PC 스캔용 API 키 및 조건 설정 (패드에서는 건드리지 마세요)", expanded=False):
+    saved_keys = load_local_keys()
+    in_app_key = st.text_input("APP_KEY", value=saved_keys.get("app_key", ""), type="password")
+    in_secret_key = st.text_input("SECRET_KEY", value=saved_keys.get("secret_key", ""), type="password")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("조건검색 포착", f"{condition_count}개")
-    c2.metric("최종 통과", f"{len(rows)}개")
-    c3.metric(now_label, f"{now_cnt}개")
-    c4.metric(recent_label, f"{recent_cnt}개")
+    with c1:
+        in_cond_name = st.text_input("조건검색명", value="엔벨로프 상단돌파")
+    with c2:
+        in_period = st.number_input("Period", min_value=5, max_value=120, value=20)
+    with c3:
+        in_percent = st.number_input("Percent (%)", min_value=1.0, max_value=50.0, value=20.0, step=1.0)
+    with c4:
+        in_sleep = st.number_input("호출간격(초)", min_value=0.1, max_value=2.0, value=0.35, step=0.05)
 
-    filter_choice = st.radio(
-        "상태 필터",
-        options=["전체 통과", now_label, recent_label],
-        horizontal=True,
-        key=radio_key,
-    )
+    if st.button("💾 이 PC에 API 키 저장"):
+        save_local_keys(in_app_key, in_secret_key)
+        st.success("kiwoom_local_keys.json에 저장되었습니다.")
 
-    if filter_choice == now_label:
-        filtered_rows = [r for r in rows if r.get("_is_now")]
-    elif filter_choice == recent_label:
-        filtered_rows = [r for r in rows if r.get("_is_recent")]
+# 버튼 동작 처리
+if fetch_gh_btn:
+    try:
+        st.session_state["snapshot"] = fetch_github_snapshot(gh_url)
+        st.session_state["last_error"] = None
+        st.toast("GitHub 최신 스냅샷을 불러왔습니다.")
+    except Exception as e:
+        st.session_state["last_error"] = f"GitHub 불러오기 실패: {e}"
+
+if run_local_btn:
+    if not in_app_key or not in_secret_key:
+        st.session_state["last_error"] = "APP_KEY와 SECRET_KEY를 먼저 입력해 주세요. (패드에서는 'GitHub 최신 결과 불러오기'를 눌러주세요)"
     else:
-        filtered_rows = rows
-
-    disp_df = _clean_display_df(filtered_rows, columns)
-    if disp_df.empty:
-        st.info(empty_msg)
-    else:
-        st.dataframe(disp_df, width="stretch", hide_index=True)
-
-
-def render_live_board(cfg: Dict[str, Any]) -> None:
-    st.set_page_config(
-        page_title=APP_TITLE,
-        page_icon="📈",
-        layout="wide",
-    )
-
-    if "scanner_data" not in st.session_state:
-        st.session_state["scanner_data"] = load_initial_snapshot(cfg["snapshot_url"])
-    if "last_error" not in st.session_state:
-        st.session_state["last_error"] = ""
-    if "snapshot_notice" not in st.session_state:
-        st.session_state["snapshot_notice"] = ""
-    if "local_scan_locked" not in st.session_state:
-        st.session_state["local_scan_locked"] = False
-
-    st.title(f"📈 {APP_TITLE}")
-    st.caption(APP_SUBTITLE)
-
-    with st.expander("☁️ GitHub 스냅샷 URL 및 자동 새로고침 설정", expanded=False):
-        snap_url = st.text_input(
-            "GitHub Raw JSON URL (선택 · 비워두면 로컬 스냅샷만 사용)",
-            value=cfg["snapshot_url"],
-            placeholder="https://raw.githubusercontent.com/.../envelope_scanner_snapshot.json",
-        ).strip()
-
-        refresh_labels = {
-            0: "끄기 (수동)",
-            60: "1분 (60초)",
-            180: "3분 (180초)",
-            300: "5분 (300초)",
-            600: "10분 (600초)",
-        }
-        refresh_options = [0, 60, 180, 300, 600]
-        default_idx = (
-            refresh_options.index(cfg["refresh_sec"])
-            if cfg["refresh_sec"] in refresh_options
-            else 4
-        )
-        refresh_sec = st.selectbox(
-            "화면 자동 갱신 주기",
-            options=refresh_options,
-            index=default_idx,
-            format_func=lambda x: refresh_labels.get(x, f"{x}초"),
-        )
-
-        col_u1, col_u2 = st.columns([1, 1])
-        with col_u1:
-            if st.button("☁️ GitHub 최신 결과 불러오기", width="stretch"):
-                st.session_state["local_scan_locked"] = False
-                if not is_valid_http_url(snap_url):
-                    st.warning("유효한 http/https GitHub Raw JSON URL을 입력해 주세요.")
-                else:
-                    try:
-                        remote_data = load_snapshot_from_url(snap_url)
-                        if remote_data:
-                            st.session_state["scanner_data"] = remote_data
-                            st.session_state["last_error"] = ""
-                            st.session_state["snapshot_notice"] = (
-                                f"GitHub 스냅샷 반영 완료 ({remote_data.get('scanned_at', '')})"
-                            )
-                            st.rerun()
-                        else:
-                            st.warning("원격 JSON에 표시할 종목 데이터가 없습니다.")
-                    except Exception as exc:
-                        st.error(f"GitHub 스냅샷 불러오기 실패: {exc}")
-
-        with col_u2:
-            if st.button("🧹 화면 초기화", width="stretch"):
-                st.session_state["scanner_data"] = None
-                st.session_state["last_error"] = ""
-                st.session_state["snapshot_notice"] = ""
-                st.session_state["local_scan_locked"] = False
-                st.rerun()
-
-    with st.expander("🔑 로컬 PC 스캔용 API 키 및 조건 설정", expanded=False):
-        env_label = st.selectbox(
-            "접속 환경",
-            options=["real", "mock"],
-            index=0 if cfg["env_mode"] == "real" else 1,
-            format_func=lambda x: "실전투자 (api.kiwoom.com)" if x == "real" else "모의투자 (mockapi.kiwoom.com)",
-        )
-        c_k1, c_k2 = st.columns(2)
-        with c_k1:
-            app_key_input = st.text_input(
-                "KIWOOM APP KEY",
-                value=cfg["app_key"],
-                type="password",
-            ).strip()
-        with c_k2:
-            secret_key_input = st.text_input(
-                "KIWOOM SECRET KEY",
-                value=cfg["secret_key"],
-                type="password",
-            ).strip()
-
-        c_p1, c_p2, c_p3, c_p4 = st.columns(4)
-        with c_p1:
-            cond_seq_input = st.text_input("조건검색 seq", value=cfg["cond_seq"]).strip()
-        with c_p2:
-            period_input = int(
-                st.number_input(
-                    "이평 기간", min_value=5, max_value=240, value=cfg["env_period"], step=1
-                )
-            )
-        with c_p3:
-            pct_input = float(
-                st.number_input(
-                    "엔벨로프 비율(%)",
-                    min_value=1.0,
-                    max_value=80.0,
-                    value=float(cfg["env_pct"]),
-                    step=1.0,
-                )
-            )
-        with c_p4:
-            lookback_input = int(
-                st.number_input(
-                    "이전 돌파/이탈(거래일)",
-                    min_value=1,
-                    max_value=30,
-                    value=cfg["lookback_days"],
-                    step=1,
-                )
-            )
-
-        save_local_chk = st.checkbox(
-            "이 PC에 키/설정 저장 (kiwoom_local_keys.json)",
-            value=True,
-        )
-
-    col_act1, col_act2 = st.columns([2, 1])
-    with col_act1:
-        run_clicked = st.button("🔍 지금 스캔 실행 (로컬 PC용)", type="primary", width="stretch")
-    with col_act2:
-        st.caption("등록된 로컬 IP에서 키움 REST API 호출")
-
-    if run_clicked:
-        st.session_state["last_error"] = ""
-        st.session_state["snapshot_notice"] = ""
-        prog_bar = st.progress(0)
-        prog_text = st.empty()
-
-        def _on_progress(cur: int, tot: int, msg: str) -> None:
-            ratio = min(1.0, cur / tot) if tot > 0 else 0.0
-            prog_bar.progress(ratio)
-            prog_text.caption(f"[{cur}/{tot}] {msg}")
-
         try:
-            if save_local_chk:
-                save_local_keys_file(
-                    {
-                        "env_mode": env_label,
-                        "app_key": app_key_input,
-                        "secret_key": secret_key_input,
-                        "cond_seq": cond_seq_input or "0",
-                        "env_period": period_input,
-                        "env_pct": pct_input,
-                        "lookback_days": lookback_input,
-                        "snapshot_url": snap_url,
-                        "refresh_sec": refresh_sec,
-                    }
-                )
+            snap = run_full_scan(in_app_key, in_secret_key, in_cond_name, int(in_period), float(in_percent), float(in_sleep))
+            st.session_state["snapshot"] = snap
+            st.session_state["last_error"] = None
+            st.toast("로컬 PC 스캔 및 스냅샷 저장이 완료되었습니다.")
+        except Exception as e:
+            st.session_state["last_error"] = f"스캔 실행 오류: {e}"
 
-            client = KiwoomScannerClient(
-                app_key=app_key_input,
-                secret_key=secret_key_input,
-                base_url=get_base_url(env_label),
-                ws_url=get_ws_url(env_label),
-                env_mode=env_label,
-                pacing_sec=API_PACING_SEC,
-            )
-            seq_val, result_rows = run_scan_once(
-                client=client,
-                condition_name=CONDITION_NAME,
-                stex_tp="K",
-                period=period_input,
-                percent=pct_input,
-                lookback_days=lookback_input,
-                pacing_sec=API_PACING_SEC,
-                max_items=0,
-                progress_bar=prog_bar,
-                cond_seq_override=cond_seq_input or "0",
-                progress_callback=_on_progress,
-            )
-            snap_payload = {
-                "scanned_at": now_str(),
-                "seq": seq_val,
-                "rows": result_rows,
-            }
-            save_json_atomic(SNAPSHOT_FILE, snap_payload)
-            st.session_state["scanner_data"] = snap_payload
-            st.session_state["local_scan_locked"] = True
-            st.session_state["snapshot_notice"] = (
-                f"로컬 스캔 완료 및 저장 ({snap_payload['scanned_at']})"
-            )
-            prog_bar.progress(1.0)
-            prog_text.caption("스캔 완료!")
-            st.rerun()
-        except Exception as exc:
-            st.session_state["last_error"] = str(exc)
-            prog_bar.empty()
-            prog_text.empty()
+if st.session_state["last_error"]:
+    st.error(st.session_state["last_error"])
 
-    if st.session_state.get("snapshot_notice"):
-        st.success(st.session_state["snapshot_notice"])
+snap = st.session_state.get("snapshot")
+if not snap:
+    st.info("표시할 스냅샷 데이터가 없습니다. 패드에서는 상단의 **[☁️ GitHub 최신 결과 불러오기]** 버튼을 눌러주세요.")
+    st.stop()
 
-    if st.session_state.get("last_error"):
-        st.error(f"실행 중 오류가 발생했습니다: {st.session_state['last_error']}")
+st.info(
+    f"**마지막 실행:** {snap.get('scanned_at', '-')}  |  "
+    f"**조건식:** {snap.get('cond_name', '-')} (seq: {snap.get('cond_seq', '-')})  |  "
+    f"**기준:** 엔벨로프({snap.get('period', 20)}, {snap.get('percent', 20)}%)"
+)
 
-    data = st.session_state.get("scanner_data")
-    if not data:
-        st.info(
-            "표시할 스냅샷 데이터가 없습니다. "
-            "로컬 PC에서는 **🔍 지금 스캔 실행 (로컬 PC용)**을 누르거나, "
-            "**☁️ GitHub 스냅샷 URL**을 설정해 주세요."
-        )
+total_cap = snap.get("total_captured", 0)
+upper_rows = snap.get("upper_rows", [])
+lower_rows = snap.get("lower_rows", [])
+
+# ---------------------------------------------------------
+# [섹션 1] 엔벨로프 상단 돌파 (+20% 위)
+# ---------------------------------------------------------
+st.markdown("---")
+st.subheader("📈 엔벨로프 상단돌파 (+20% 상단선 상회)")
+
+u_now_cnt = sum(1 for r in upper_rows if r.get("upper_now"))
+u_rec_cnt = sum(1 for r in upper_rows if r.get("upper_recent"))
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("조건검색 포착", f"{total_cap}개")
+m2.metric("상단 최종 통과", f"{len(upper_rows)}개")
+m3.metric("현재 상단 상회 중", f"{u_now_cnt}개")
+m4.metric("이전 5일 내 돌파", f"{u_rec_cnt}개")
+
+u_filter = st.radio("상단 보기 필터", ["전체 통과", "상단 상회 중", "이전 5일 내 돌파"], horizontal=True, key="u_filter")
+filtered_upper = upper_rows
+if u_filter == "상단 상회 중":
+    filtered_upper = [r for r in upper_rows if r.get("upper_now")]
+elif u_filter == "이전 5일 내 돌파":
+    filtered_upper = [r for r in upper_rows if r.get("upper_recent")]
+
+if filtered_upper:
+    df_u = pd.DataFrame(filtered_upper)
+    show_cols_u = ["종목코드", "종목명", "upper_status", "close", "upper", "upper_diff_pct", "ma", "date"]
+    df_u_view = df_u[[c for c in show_cols_u if c in df_u.columns]].rename(columns={
+        "upper_status": "상태",
+        "close": "현재가(종가)",
+        "upper": "상단선(+20%)",
+        "upper_diff_pct": "상단대비(%)",
+        "ma": "20일선",
+        "date": "기준일",
+    })
+    st.dataframe(df_u_view, use_container_width=True, hide_index=True)
+else:
+    st.write("표시할 상단 돌파 종목이 없습니다.")
+
+# ---------------------------------------------------------
+# [섹션 2] 엔벨로프 하단 이탈 (-20% 하단선 아래)
+# ---------------------------------------------------------
+st.markdown("---")
+st.subheader("📉 엔벨로프 하단돌파 (-20% 하단선 시가·종가 하회)")
+
+l_now_cnt = sum(1 for r in lower_rows if r.get("lower_now"))
+l_rec_cnt = sum(1 for r in lower_rows if r.get("lower_recent"))
+
+lm1, lm2, lm3, lm4 = st.columns(4)
+lm1.metric("조건검색 포착", f"{total_cap}개")
+lm2.metric("하단 최종 통과", f"{len(lower_rows)}개")
+lm3.metric("현재 하단 하회 중", f"{l_now_cnt}개")
+lm4.metric("이전 5일 내 이탈", f"{l_rec_cnt}개")
+
+l_filter = st.radio("하단 보기 필터", ["전체 통과", "하단 하회 중", "이전 5일 내 이탈"], horizontal=True, key="l_filter")
+filtered_lower = lower_rows
+if l_filter == "하단 하회 중":
+    filtered_lower = [r for r in lower_rows if r.get("lower_now")]
+elif l_filter == "이전 5일 내 이탈":
+    filtered_lower = [r for r in lower_rows if r.get("lower_recent")]
+
+if filtered_lower:
+    df_l = pd.DataFrame(filtered_lower)
+    show_cols_l = ["종목코드", "종목명", "lower_status", "lower_reason", "open", "close", "low", "lower", "lower_diff_pct", "ma", "date"]
+    df_l_view = df_l[[c for c in show_cols_l if c in df_l.columns]].rename(columns={
+        "lower_status": "상태",
+        "lower_reason": "이탈기준",
+        "open": "시가",
+        "close": "현재가(종가)",
+        "low": "저가",
+        "lower": "하단선(-20%)",
+        "lower_diff_pct": "하단대비(%)",
+        "ma": "20일선",
+        "date": "기준일",
+    })
+    st.dataframe(df_l_view, use_container_width=True, hide_index=True)
+else:
+    st.write("표시할 하단 이탈 종목이 없습니다.")
+
+# ---------------------------------------------------------
+# [섹션 3] 전체 포착 종목 원본 점검용
+# ---------------------------------------------------------
+with st.expander("📋 조건검색 전체 종목 상세 보기 (디버깅용)", expanded=False):
+    all_rows = snap.get("all_rows", [])
+    if all_rows:
+        df_all = pd.DataFrame(all_rows)
+        cols_all = ["종목코드", "종목명", "open", "close", "ma", "upper", "lower", "upper_status", "lower_status"]
+        st.dataframe(df_all[[c for c in cols_all if c in df_all.columns]], use_container_width=True, hide_index=True)
     else:
-        scanned_at = data.get("scanned_at") or data.get("generated_at") or "-"
-        seq_val = data.get("seq") or data.get("cond_seq") or "-"
-        raw_rows = data.get("rows") or []
-        upper_rows, lower_rows, cond_cnt = split_upper_and_lower_rows(raw_rows)
+        st.write("상세 데이터가 없습니다.")
 
-        st.markdown(
-            f"**마지막 실행:** `{scanned_at}` &nbsp;|&nbsp; "
-            f"**조건 seq:** `{seq_val}` &nbsp;|&nbsp; "
-            f"**기준:** `({cfg['env_period']}, {cfg['env_pct']:g})` / 이전 `{cfg['lookback_days']}`거래일"
-        )
-
-        render_signal_section(
-            section_title="📈 엔벨로프 상단돌파",
-            rows=upper_rows,
-            condition_count=cond_cnt,
-            now_label="상단 상회 중",
-            recent_label=f"이전 {cfg['lookback_days']}일 내 돌파",
-            radio_key="upper_filter_radio",
-            columns=[
-                "종목코드",
-                "종목명",
-                "상태",
-                "현재가",
-                "등락률(%)",
-                "상단선(20,20)",
-                "상단괴리(%)",
-                "최근돌파일",
-                "기준일",
-                "거래량",
-            ],
-            empty_msg="선택한 조건에 해당하는 엔벨로프 상단돌파 종목이 없습니다.",
-        )
-
-        st.divider()
-
-        render_signal_section(
-            section_title="📉 엔벨로프 하단돌파 (시가·종가 하회)",
-            rows=lower_rows,
-            condition_count=cond_cnt,
-            now_label="하단 하회 중",
-            recent_label=f"이전 {cfg['lookback_days']}일 내 이탈",
-            radio_key="lower_filter_radio",
-            columns=[
-                "종목코드",
-                "종목명",
-                "상태",
-                "이탈기준",
-                "현재가",
-                "등락률(%)",
-                "하단선(20,20)",
-                "하단괴리(%)",
-                "최근이탈일",
-                "기준일",
-                "거래량",
-            ],
-            empty_msg="선택한 조건에 해당하는 엔벨로프 하단돌파(이탈) 종목이 없습니다.",
-        )
-
-    if refresh_sec and refresh_sec > 0:
-        time.sleep(refresh_sec)
-        if is_valid_http_url(snap_url) and not st.session_state.get("local_scan_locked"):
-            try:
-                remote_data = load_snapshot_from_url(snap_url)
-                if remote_data:
-                    st.session_state["scanner_data"] = remote_data
-            except Exception:
-                pass
-        st.rerun()
-
-
-def main() -> None:
-    cfg = resolve_initial_config()
-    render_live_board(cfg)
-
-
-if __name__ == "__main__":
-    main()
+# 자동 갱신 타이머
+refresh_map = {"1분마다": 60, "5분마다": 300, "10분마다": 600}
+if auto_refresh in refresh_map:
+    time.sleep(refresh_map[auto_refresh])
+    st.rerun()
