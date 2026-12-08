@@ -352,12 +352,15 @@ class KiwoomScannerClient:
         clean_targets = [c.strip() for c in condition_names if c and c.strip()]
         results: Dict[str, Tuple[str, List[Dict[str, str]]]] = {}
 
-        async with websockets.connect(self.ws_url, open_timeout=10) as ws:
+        async with websockets.connect(self.ws_url, open_timeout=15) as ws:
             await ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
 
             cond_map: Dict[str, str] = {}
-            for _ in range(15):
-                raw = await asyncio.wait_for(ws.recv(), timeout=10)
+            for _ in range(30):
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                except asyncio.TimeoutError:
+                    break
                 msg = json.loads(raw)
                 trnm = msg.get("trnm")
                 ret_code = str(msg.get("return_code", "0"))
@@ -404,18 +407,27 @@ class KiwoomScannerClient:
                     )
                 )
 
-                for _ in range(15):
-                    raw = await asyncio.wait_for(ws.recv(), timeout=10)
+                hits: List[Dict[str, str]] = []
+                seen: set[str] = set()
+                got_response = False
+
+                for _ in range(30):
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                    except asyncio.TimeoutError:
+                        break
                     msg = json.loads(raw)
                     if msg.get("trnm") != "CNSRREQ":
                         continue
+                    resp_seq = str(msg.get("seq", matched_seq)).strip()
+                    if resp_seq and resp_seq != matched_seq:
+                        continue
+                    got_response = True
                     ret_code = str(msg.get("return_code", "0"))
                     if ret_code not in ("0", ""):
-                        raise RuntimeError(f"조건검색 요청({cond_name}) 오류: {msg}")
+                        break
 
                     rows = msg.get("data") or []
-                    hits: List[Dict[str, str]] = []
-                    seen: set[str] = set()
                     for r in rows:
                         if isinstance(r, dict):
                             code = normalize_code(r.get("9001") or r.get("jmcode"))
@@ -426,9 +438,10 @@ class KiwoomScannerClient:
                         if code and code not in seen:
                             seen.add(code)
                             hits.append({"code": code, "name": name or code})
-
-                    results[cond_name] = (matched_seq, hits)
                     break
+
+                if got_response or cond_name not in results:
+                    results[cond_name] = (matched_seq, hits)
 
         return results
 
@@ -617,6 +630,44 @@ def evaluate_envelope_signals(
     }
 
 
+def _fallback_stock_row(
+    code: str,
+    name: str,
+    from_u: bool,
+    from_l: bool,
+    upper_cnt: int,
+    lower_cnt: int,
+) -> Dict[str, Any]:
+    return {
+        "종목코드": code,
+        "종목명": name,
+        "상태": "영웅문 상단 검색" if from_u else "영웅문 하단 검색",
+        "현재가": 0,
+        "등락률(%)": 0.0,
+        "상단선(20,20)": 0,
+        "상단괴리(%)": 0.0,
+        "최근돌파일": "-",
+        "기준일": "-",
+        "거래량": 0,
+        "_from_upper_cond": from_u,
+        "_from_lower_cond": from_l,
+        "_is_now": False,
+        "_is_recent": False,
+        "_upper_passed": from_u,
+        "_condition_count": upper_cnt,
+        "_lower_condition_count": lower_cnt,
+        "_lower_passed": from_l,
+        "_lower_status": "영웅문 하단 검색",
+        "_lower_break_type": "-",
+        "_lower_open": 0,
+        "_lower_price": 0,
+        "_lower_gap_pct": 0.0,
+        "_lower_break_date": "-",
+        "_lower_is_now": False,
+        "_lower_is_recent": False,
+    }
+
+
 def build_combined_row(
     base_info: Dict[str, Any],
     ev: Dict[str, Any],
@@ -738,37 +789,12 @@ def run_scan_once(
                 )
             else:
                 result_rows.append(
-                    {
-                        "종목코드": code,
-                        "종목명": name,
-                        "상태": "영웅문 상단 검색" if from_u else "영웅문 하단 검색",
-                        "현재가": 0,
-                        "등락률(%)": 0.0,
-                        "상단선(20,20)": 0,
-                        "상단괴리(%)": 0.0,
-                        "최근돌파일": "-",
-                        "기준일": "-",
-                        "거래량": 0,
-                        "_from_upper_cond": from_u,
-                        "_from_lower_cond": from_l,
-                        "_is_now": False,
-                        "_is_recent": False,
-                        "_upper_passed": from_u,
-                        "_condition_count": upper_cnt,
-                        "_lower_condition_count": lower_cnt,
-                        "_lower_passed": from_l,
-                        "_lower_status": "영웅문 하단 검색",
-                        "_lower_break_type": "-",
-                        "_lower_open": 0,
-                        "_lower_price": 0,
-                        "_lower_gap_pct": 0.0,
-                        "_lower_break_date": "-",
-                        "_lower_is_now": False,
-                        "_lower_is_recent": False,
-                    }
+                    _fallback_stock_row(code, name, from_u, from_l, upper_cnt, lower_cnt)
                 )
         except Exception:
-            pass
+            result_rows.append(
+                _fallback_stock_row(code, name, from_u, from_l, upper_cnt, lower_cnt)
+            )
 
         delay = pacing_sec if pacing_sec > 0 else client.pacing_sec
         if delay > 0 and idx < total:
