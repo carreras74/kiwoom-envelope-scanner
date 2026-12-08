@@ -21,7 +21,7 @@ import websockets
 # ==============================================================================
 APP_TITLE = "엔벨로프 상단·하단 통합 스캐너"
 APP_SUBTITLE = (
-    "10분 주기 스냅샷 확인 · 엔벨로프(20, 20) 상단 상회 및 시가·종가 기준 하단 이탈 종목"
+    "10분 주기 스냅샷 확인 · 엔벨로프(20, 20) 상단 상회(+%) 및 하단 이탈(-%) 종목 분리 조회"
 )
 
 IS_MOCK = False
@@ -54,7 +54,9 @@ DEFAULT_ENV_PCT = ENVELOPE_PERCENT
 DEFAULT_LOOKBACK_DAYS = LOOKBACK_BREAKOUT_DAYS
 DEFAULT_REFRESH_SEC = 600
 API_PACING_SEC = 0.25
+
 CONDITION_NAME = "엔벨로프 상단돌파"
+LOWER_CONDITION_NAME = "엔벨로프 하단돌파"
 
 
 # ==============================================================================
@@ -204,9 +206,12 @@ def resolve_initial_config() -> Dict[str, Any]:
     secret_key = get_secret_or_env(
         "KIWOOM_SECRET_KEY", str(local_keys.get("secret_key", "")).strip()
     )
-    cond_seq = str(
-        get_secret_or_env("KIWOOM_COND_SEQ", str(local_keys.get("cond_seq", "0")).strip())
-    ).strip()
+    upper_cond_name = str(
+        local_keys.get("upper_cond_name", CONDITION_NAME)
+    ).strip() or CONDITION_NAME
+    lower_cond_name = str(
+        local_keys.get("lower_cond_name", LOWER_CONDITION_NAME)
+    ).strip() or LOWER_CONDITION_NAME
 
     env_period = int(
         to_float(
@@ -246,7 +251,8 @@ def resolve_initial_config() -> Dict[str, Any]:
         "env_mode": env_mode,
         "app_key": app_key,
         "secret_key": secret_key,
-        "cond_seq": cond_seq if cond_seq else "0",
+        "upper_cond_name": upper_cond_name,
+        "lower_cond_name": lower_cond_name,
         "env_period": max(5, min(240, env_period)),
         "env_pct": max(1.0, min(80.0, env_pct)),
         "lookback_days": max(1, min(30, lookback_days)),
@@ -337,25 +343,20 @@ class KiwoomScannerClient:
             raise RuntimeError(f"TR({api_id}) 오류: {data}")
         return data
 
-    async def _fetch_condition_hits_ws_async(
+    async def _fetch_multiple_conditions_ws_async(
         self,
-        condition_name: str,
+        condition_names: List[str],
         stex_tp: str = "K",
-        seq_override: Optional[str] = None,
-    ) -> Tuple[str, List[Dict[str, str]]]:
+    ) -> Dict[str, Tuple[str, List[Dict[str, str]]]]:
         token = self.issue_token()
+        clean_targets = [c.strip() for c in condition_names if c and c.strip()]
+        results: Dict[str, Tuple[str, List[Dict[str, str]]]] = {}
 
         async with websockets.connect(self.ws_url, open_timeout=10) as ws:
             await ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
 
-            target_seq: Optional[str] = (
-                str(seq_override).strip() if (seq_override and str(seq_override).strip()) else None
-            )
-            logged_in = False
-            cnsrlst_sent = False
-            cnsrreq_sent = False
-
-            for _ in range(20):
+            cond_map: Dict[str, str] = {}
+            for _ in range(15):
                 raw = await asyncio.wait_for(ws.recv(), timeout=10)
                 msg = json.loads(raw)
                 trnm = msg.get("trnm")
@@ -364,80 +365,55 @@ class KiwoomScannerClient:
                 if trnm == "LOGIN":
                     if ret_code not in ("0", ""):
                         raise RuntimeError(f"웹소켓 LOGIN 실패: {msg}")
-                    logged_in = True
-                    if target_seq and not cnsrreq_sent:
-                        cnsrreq_sent = True
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "trnm": "CNSRREQ",
-                                    "seq": target_seq,
-                                    "search_type": "0",
-                                    "stex_tp": stex_tp,
-                                    "cont_yn": "N",
-                                    "next_key": "",
-                                }
-                            )
-                        )
-                    elif not cnsrlst_sent:
-                        cnsrlst_sent = True
-                        await ws.send(json.dumps({"trnm": "CNSRLST"}))
+                    await ws.send(json.dumps({"trnm": "CNSRLST"}))
 
                 elif trnm == "CNSRLST":
                     if ret_code not in ("0", ""):
                         raise RuntimeError(f"조건검색 목록(CNSRLST) 실패: {msg}")
-                    available: List[str] = []
-                    matched_seq: Optional[str] = None
                     for item in msg.get("data") or []:
                         if isinstance(item, (list, tuple)) and len(item) >= 2:
-                            seq_val, name_val = str(item[0]).strip(), str(item[1]).strip()
+                            cond_map[str(item[1]).strip()] = str(item[0]).strip()
                         elif isinstance(item, dict):
-                            seq_val = str(item.get("seq", "")).strip()
-                            name_val = str(item.get("name", "")).strip()
-                        else:
-                            continue
-                        available.append(f"{name_val}(seq={seq_val})")
-                        if name_val == condition_name and not matched_seq:
-                            matched_seq = seq_val
+                            nm = str(item.get("name", "")).strip()
+                            sq = str(item.get("seq", "")).strip()
+                            if nm and sq:
+                                cond_map[nm] = sq
+                    break
 
-                    if not matched_seq and condition_name:
-                        for item in msg.get("data") or []:
-                            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                                seq_val, name_val = str(item[0]).strip(), str(item[1]).strip()
-                            elif isinstance(item, dict):
-                                seq_val = str(item.get("seq", "")).strip()
-                                name_val = str(item.get("name", "")).strip()
-                            else:
-                                continue
-                            if condition_name in name_val:
-                                matched_seq = seq_val
-                                break
+            for cond_name in clean_targets:
+                matched_seq = cond_map.get(cond_name)
+                if not matched_seq:
+                    for k, v in cond_map.items():
+                        if cond_name in k:
+                            matched_seq = v
+                            break
 
-                    if not matched_seq:
-                        raise RuntimeError(
-                            f"조건검색명 '{condition_name}'을 찾지 못했습니다. "
-                            f"총 {len(available)}개 중 일치 항목 없음"
-                        )
+                if not matched_seq:
+                    # 아직 영웅문에 해당 조건식이 없으면 건너뜀
+                    continue
 
-                    target_seq = matched_seq
-                    if not cnsrreq_sent:
-                        cnsrreq_sent = True
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "trnm": "CNSRREQ",
-                                    "seq": target_seq,
-                                    "search_type": "0",
-                                    "stex_tp": stex_tp,
-                                    "cont_yn": "N",
-                                    "next_key": "",
-                                }
-                            )
-                        )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "trnm": "CNSRREQ",
+                            "seq": matched_seq,
+                            "search_type": "0",
+                            "stex_tp": stex_tp,
+                            "cont_yn": "N",
+                            "next_key": "",
+                        }
+                    )
+                )
 
-                elif trnm == "CNSRREQ":
+                for _ in range(15):
+                    raw = await asyncio.wait_for(ws.recv(), timeout=10)
+                    msg = json.loads(raw)
+                    if msg.get("trnm") != "CNSRREQ":
+                        continue
+                    ret_code = str(msg.get("return_code", "0"))
                     if ret_code not in ("0", ""):
-                        raise RuntimeError(f"조건검색 요청(CNSRREQ) 오류: {msg}")
+                        raise RuntimeError(f"조건검색 요청({cond_name}) 오류: {msg}")
+
                     rows = msg.get("data") or []
                     hits: List[Dict[str, str]] = []
                     seen: set[str] = set()
@@ -451,11 +427,11 @@ class KiwoomScannerClient:
                         if code and code not in seen:
                             seen.add(code)
                             hits.append({"code": code, "name": name or code})
-                    return target_seq or "", hits
 
-            if not logged_in:
-                raise RuntimeError("웹소켓 LOGIN 응답이 수신되지 않았습니다.")
-            raise RuntimeError("웹소켓 조건검색 응답 대기 시간 초과")
+                    results[cond_name] = (matched_seq, hits)
+                    break
+
+        return results
 
     def get_condition_hits(
         self,
@@ -463,29 +439,29 @@ class KiwoomScannerClient:
         stex_tp: str = "K",
         seq_override: Optional[str] = None,
     ) -> Tuple[str, List[Dict[str, str]]]:
-        return asyncio.run(
-            self._fetch_condition_hits_ws_async(
-                condition_name=condition_name,
+        res_map = asyncio.run(
+            self._fetch_multiple_conditions_ws_async(
+                condition_names=[condition_name],
                 stex_tp=stex_tp,
-                seq_override=seq_override,
+            )
+        )
+        if condition_name not in res_map:
+            raise RuntimeError(f"조건검색명 '{condition_name}'을 찾지 못했습니다.")
+        return res_map[condition_name]
+
+    def get_multi_condition_hits(
+        self,
+        condition_names: List[str],
+        stex_tp: str = "K",
+    ) -> Dict[str, Tuple[str, List[Dict[str, str]]]]:
+        return asyncio.run(
+            self._fetch_multiple_conditions_ws_async(
+                condition_names=condition_names,
+                stex_tp=stex_tp,
             )
         )
 
-    def fetch_condition_stocks(
-        self,
-        seq: str = "0",
-        stex_tp: str = "K",
-        condition_name: str = CONDITION_NAME,
-    ) -> List[Dict[str, str]]:
-        _, hits = self.get_condition_hits(
-            condition_name=condition_name,
-            stex_tp=stex_tp,
-            seq_override=seq if seq else None,
-        )
-        return hits
-
     def get_daily_chart(self, stk_cd: str, base_dt: Optional[str] = None) -> List[Dict[str, Any]]:
-        """주식일봉차트조회요청 (ka10081) -> 일자 오름차순 정렬"""
         data = self.post_tr(
             endpoint="/api/dostk/chart",
             api_id="ka10081",
@@ -571,6 +547,7 @@ def evaluate_envelope_signals(
     latest_ma = float(latest["ma"])
     latest_date = str(latest["date"])
 
+    # 1) 상단 돌파 (+20% 위)
     upper_now = bool(latest["upper_above"])
     prev_slice = valid.iloc[-(lookback_days + 1) : -1] if len(valid) > 1 else valid.iloc[0:0]
     upper_prev_days = prev_slice[prev_slice["upper_above"]]
@@ -592,11 +569,17 @@ def evaluate_envelope_signals(
         ((latest_close - latest_upper) / latest_upper) * 100.0 if latest_upper > 0 else 0.0
     )
 
+    # 2) 하단 이탈 (-20% 아래: 하단괴리 -% 구간)
     lower_now_type = latest["lower_break_type"]
     lower_now = lower_now_type is not None
     lower_prev_days = prev_slice[prev_slice["lower_broken"]]
 
-    lower_recent_break = (not lower_now) and (not lower_prev_days.empty)
+    # 이전 5일 내 이탈은 현재가가 여전히 중심선(20일선) 미만일 때만 유효 처리 (중간선 반등 종목 제외)
+    lower_recent_break = (
+        (not lower_now)
+        and (not lower_prev_days.empty)
+        and (latest_close < latest_ma)
+    )
     lower_passed = lower_now or lower_recent_break
 
     if lower_now:
@@ -613,6 +596,7 @@ def evaluate_envelope_signals(
         lower_break_date = ""
         lower_break_type = "-"
 
+    # 하단선 대비 괴리율: 현재가가 하단선보다 아래면 마이너스(-%)로 표시됨
     lower_gap_pct = (
         ((latest_close - latest_lower) / latest_lower) * 100.0 if latest_lower > 0 else 0.0
     )
@@ -647,7 +631,10 @@ def evaluate_envelope_signals(
 
 
 def build_combined_row(
-    base_info: Dict[str, Any], ev: Dict[str, Any], condition_count: int
+    base_info: Dict[str, Any],
+    ev: Dict[str, Any],
+    upper_cond_count: int,
+    lower_cond_count: int,
 ) -> Dict[str, Any]:
     return {
         "종목코드": base_info["code"],
@@ -663,10 +650,12 @@ def build_combined_row(
         "_is_now": ev["upper_now"],
         "_is_recent": ev["upper_recent_break"],
         "_upper_passed": ev["upper_passed"],
-        "_condition_count": condition_count,
+        "_condition_count": upper_cond_count,
+        "_lower_condition_count": lower_cond_count,
         "_lower_passed": ev["lower_passed"],
         "_lower_status": ev["lower_status"],
         "_lower_break_type": ev["lower_break_type"],
+        "_lower_open": ev["open_price"],
         "_lower_price": ev["lower_price"],
         "_lower_gap_pct": ev["lower_gap_pct"],
         "_lower_break_date": ev["lower_break_date"],
@@ -678,6 +667,7 @@ def build_combined_row(
 def run_scan_once(
     client: KiwoomScannerClient,
     condition_name: str = CONDITION_NAME,
+    lower_condition_name: str = LOWER_CONDITION_NAME,
     stex_tp: str = "K",
     period: int = ENVELOPE_PERIOD,
     percent: float = ENVELOPE_PERCENT,
@@ -689,18 +679,40 @@ def run_scan_once(
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     client.issue_token(force=False)
-    seq_val, cond_stocks = client.get_condition_hits(
-        condition_name=condition_name,
-        stex_tp=stex_tp,
-        seq_override=None,
-    )
-    if max_items and max_items > 0:
-        cond_stocks = cond_stocks[:max_items]
 
-    total = len(cond_stocks)
+    target_names = [condition_name]
+    if lower_condition_name and lower_condition_name != condition_name:
+        target_names.append(lower_condition_name)
+
+    hits_map = client.get_multi_condition_hits(
+        condition_names=target_names,
+        stex_tp=stex_tp,
+    )
+
+    if condition_name not in hits_map:
+        raise RuntimeError(f"조건검색명 '{condition_name}'을 찾지 못했습니다.")
+
+    upper_seq, upper_stocks = hits_map[condition_name]
+    lower_seq, lower_stocks = hits_map.get(lower_condition_name, ("-", []))
+
+    if max_items and max_items > 0:
+        upper_stocks = upper_stocks[:max_items]
+        lower_stocks = lower_stocks[:max_items]
+
+    merged_stocks: List[Dict[str, str]] = []
+    seen_codes: set[str] = set()
+    for item in upper_stocks + lower_stocks:
+        c = item["code"]
+        if c not in seen_codes:
+            seen_codes.add(c)
+            merged_stocks.append(item)
+
+    total = len(merged_stocks)
+    upper_cnt = len(upper_stocks)
+    lower_cnt = len(lower_stocks)
     result_rows: List[Dict[str, Any]] = []
 
-    for idx, item in enumerate(cond_stocks, start=1):
+    for idx, item in enumerate(merged_stocks, start=1):
         code = item["code"]
         name = item["name"]
         if progress_callback:
@@ -718,7 +730,12 @@ def run_scan_once(
             )
             if ev is not None and (ev["upper_passed"] or ev["lower_passed"]):
                 result_rows.append(
-                    build_combined_row({"code": code, "name": name}, ev, condition_count=total)
+                    build_combined_row(
+                        {"code": code, "name": name},
+                        ev,
+                        upper_cond_count=upper_cnt,
+                        lower_cond_count=lower_cnt,
+                    )
                 )
         except Exception:
             pass
@@ -727,20 +744,23 @@ def run_scan_once(
         if delay > 0 and idx < total:
             time.sleep(delay)
 
-    return seq_val, result_rows
+    seq_label = f"{upper_seq}" if lower_seq == "-" else f"상단:{upper_seq} / 하단:{lower_seq}"
+    return seq_label, result_rows
 
 
 def split_upper_and_lower_rows(
     raw_rows: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, int]:
     upper_list: List[Dict[str, Any]] = []
     lower_list: List[Dict[str, Any]] = []
-    cond_cnt = 0
+    upper_cond_cnt = 0
+    lower_cond_cnt = 0
 
     for r in raw_rows or []:
         if not isinstance(r, dict):
             continue
-        cond_cnt = max(cond_cnt, int(to_float(r.get("_condition_count")) or 0))
+        upper_cond_cnt = max(upper_cond_cnt, int(to_float(r.get("_condition_count")) or 0))
+        lower_cond_cnt = max(lower_cond_cnt, int(to_float(r.get("_lower_condition_count")) or 0))
 
         has_upper_flag = r.get("_upper_passed")
         if has_upper_flag is True or (has_upper_flag is None and ("상단선(20,20)" in r or "상태" in r)):
@@ -769,6 +789,7 @@ def split_upper_and_lower_rows(
                     "종목명": r.get("종목명", ""),
                     "상태": r.get("_lower_status", "하단 이탈"),
                     "이탈기준": r.get("_lower_break_type", "-"),
+                    "시가": r.get("_lower_open", 0),
                     "현재가": r.get("현재가", 0),
                     "등락률(%)": r.get("등락률(%)", 0),
                     "하단선(20,20)": r.get("_lower_price", 0),
@@ -793,7 +814,7 @@ def split_upper_and_lower_rows(
             (to_float(x.get("하단괴리(%)")) or 999.0),
         )
     )
-    return upper_list, lower_list, cond_cnt
+    return upper_list, lower_list, upper_cond_cnt, lower_cond_cnt
 
 
 # ==============================================================================
@@ -985,16 +1006,24 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 type="password",
             ).strip()
 
-        c_p1, c_p2, c_p3, c_p4 = st.columns(4)
+        c_n1, c_n2 = st.columns(2)
+        with c_n1:
+            upper_cond_input = st.text_input(
+                "상단 조건검색식 이름", value=cfg["upper_cond_name"]
+            ).strip()
+        with c_n2:
+            lower_cond_input = st.text_input(
+                "하단 조건검색식 이름 (영웅문 저장명)", value=cfg["lower_cond_name"]
+            ).strip()
+
+        c_p1, c_p2, c_p3 = st.columns(3)
         with c_p1:
-            cond_seq_input = st.text_input("조건검색 seq", value=cfg["cond_seq"]).strip()
-        with c_p2:
             period_input = int(
                 st.number_input(
                     "이평 기간", min_value=5, max_value=240, value=cfg["env_period"], step=1
                 )
             )
-        with c_p3:
+        with c_p2:
             pct_input = float(
                 st.number_input(
                     "엔벨로프 비율(%)",
@@ -1004,7 +1033,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                     step=1.0,
                 )
             )
-        with c_p4:
+        with c_p3:
             lookback_input = int(
                 st.number_input(
                     "이전 돌파/이탈(거래일)",
@@ -1044,7 +1073,8 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                         "env_mode": env_label,
                         "app_key": app_key_input,
                         "secret_key": secret_key_input,
-                        "cond_seq": cond_seq_input or "0",
+                        "upper_cond_name": upper_cond_input or CONDITION_NAME,
+                        "lower_cond_name": lower_cond_input or LOWER_CONDITION_NAME,
                         "env_period": period_input,
                         "env_pct": pct_input,
                         "lookback_days": lookback_input,
@@ -1063,7 +1093,8 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
             )
             seq_val, result_rows = run_scan_once(
                 client=client,
-                condition_name=CONDITION_NAME,
+                condition_name=upper_cond_input or CONDITION_NAME,
+                lower_condition_name=lower_cond_input or LOWER_CONDITION_NAME,
                 stex_tp="K",
                 period=period_input,
                 percent=pct_input,
@@ -1071,7 +1102,6 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 pacing_sec=API_PACING_SEC,
                 max_items=0,
                 progress_bar=prog_bar,
-                cond_seq_override=cond_seq_input or "0",
                 progress_callback=_on_progress,
             )
             snap_payload = {
@@ -1110,7 +1140,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
         scanned_at = data.get("scanned_at") or data.get("generated_at") or "-"
         seq_val = data.get("seq") or data.get("cond_seq") or "-"
         raw_rows = data.get("rows") or []
-        upper_rows, lower_rows, cond_cnt = split_upper_and_lower_rows(raw_rows)
+        upper_rows, lower_rows, upper_cnt, lower_cnt = split_upper_and_lower_rows(raw_rows)
 
         st.markdown(
             f"**마지막 실행:** `{scanned_at}` &nbsp;|&nbsp; "
@@ -1119,9 +1149,9 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
         )
 
         render_signal_section(
-            section_title="📈 엔벨로프 상단돌파",
+            section_title="📈 엔벨로프 상단돌파 (+20% 상단선 상회)",
             rows=upper_rows,
-            condition_count=cond_cnt,
+            condition_count=upper_cnt,
             now_label="상단 상회 중",
             recent_label=f"이전 {cfg['lookback_days']}일 내 돌파",
             radio_key="upper_filter_radio",
@@ -1143,9 +1173,9 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
         st.divider()
 
         render_signal_section(
-            section_title="📉 엔벨로프 하단돌파 (시가·종가 하회)",
+            section_title="📉 엔벨로프 하단돌파 (-20% 하단선 이탈 · 하단괴리 -%)",
             rows=lower_rows,
-            condition_count=cond_cnt,
+            condition_count=lower_cnt,
             now_label="하단 하회 중",
             recent_label=f"이전 {cfg['lookback_days']}일 내 이탈",
             radio_key="lower_filter_radio",
@@ -1154,6 +1184,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 "종목명",
                 "상태",
                 "이탈기준",
+                "시가",
                 "현재가",
                 "등락률(%)",
                 "하단선(20,20)",
@@ -1162,7 +1193,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 "기준일",
                 "거래량",
             ],
-            empty_msg="선택한 조건에 해당하는 엔벨로프 하단돌파(이탈) 종목이 없습니다.",
+            empty_msg="선택한 조건에 해당하는 엔벨로프 하단돌파(-%) 종목이 없습니다. (영웅문에 '엔벨로프 하단돌파' 조건식을 저장하면 자동 연동됩니다)",
         )
 
     if refresh_sec and refresh_sec > 0:
