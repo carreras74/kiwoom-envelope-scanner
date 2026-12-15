@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -21,7 +22,7 @@ import websockets
 # ==============================================================================
 APP_TITLE = "엔벨로프 상단·하단 통합 스캐너"
 APP_SUBTITLE = (
-    "10분 주기 스냅샷 확인 · 영웅문 상단·하단 조건검색 종목 전량 수집 및 상태별 조회"
+    "10분 주기 스냅샷 확인 · 영웅문 상단·하단 및 분빨파 우하향 돌파·a회귀 통합 조회"
 )
 
 IS_MOCK = False
@@ -57,6 +58,11 @@ API_PACING_SEC = 0.25
 
 CONDITION_NAME = "엔벨로프 상단돌파"
 LOWER_CONDITION_NAME = "엔벨로프 하단돌파"
+BUNPPALPA_CONDITION_NAME = "분빨파관련"
+
+TREND_LOOKBACK_DAYS = 120       # 약 6개월(120거래일)
+A_RETEST_DELAY_DAYS = 4         # a 형성일 이후 4거래일 경과 후부터 탐색
+A_NEAR_TOL_PCT = 2.0            # a 저가 기준 ±2% 근접/통과 허용 범위
 
 
 # ==============================================================================
@@ -141,6 +147,30 @@ def format_yyyymmdd(dt_str: str) -> str:
     return str(dt_str or "")
 
 
+def is_regular_market_row(row: Dict[str, Any]) -> bool:
+    """넥스트장(NXT) 및 15:30 이후 시간외 단일가/장후 레코드 배제용 판별."""
+    if not isinstance(row, dict):
+        return False
+    # 거래소/시장 구분 필드가 있다면 정규장(KRX / K / KOSPI / KOSDAQ 등)만 허용
+    mkt = str(
+        row.get("stex_tp")
+        or row.get("mrkt_tp")
+        or row.get("exch_div_nm")
+        or ""
+    ).strip().upper()
+    if mkt in {"N", "NXT", "NEXT", "AFTER", "OVERTIME", "시간외", "넥스트"}:
+        return False
+
+    # 시각(HHMMSS) 필드가 명시되어 있는 경우 09:00:00 ~ 15:30:00 정규장만 허용
+    tm_raw = re.sub(r"[^0-9]", "", str(row.get("tm") or row.get("cntr_tm") or row.get("time") or ""))
+    if len(tm_raw) >= 4:
+        hhmm = int(tm_raw[:4])
+        if hhmm < 900 or hhmm > 1530:
+            return False
+
+    return True
+
+
 def classify_lower_break_type(
     open_p: Optional[float], close_p: Optional[float], lower_p: Optional[float]
 ) -> Optional[str]:
@@ -212,6 +242,9 @@ def resolve_initial_config() -> Dict[str, Any]:
     lower_cond_name = str(
         local_keys.get("lower_cond_name", LOWER_CONDITION_NAME)
     ).strip() or LOWER_CONDITION_NAME
+    bunppalpa_cond_name = str(
+        local_keys.get("bunppalpa_cond_name", BUNPPALPA_CONDITION_NAME)
+    ).strip() or BUNPPALPA_CONDITION_NAME
 
     env_period = int(
         to_float(
@@ -253,6 +286,7 @@ def resolve_initial_config() -> Dict[str, Any]:
         "secret_key": secret_key,
         "upper_cond_name": upper_cond_name,
         "lower_cond_name": lower_cond_name,
+        "bunppalpa_cond_name": bunppalpa_cond_name,
         "env_period": max(5, min(240, env_period)),
         "env_pct": max(1.0, min(80.0, env_pct)),
         "lookback_days": max(1, min(30, lookback_days)),
@@ -349,7 +383,7 @@ class KiwoomScannerClient:
         cond_name: str,
         stex_tp: str = "K",
     ) -> Optional[Tuple[str, List[Dict[str, str]]]]:
-        """조건식 1개당 독립된 웹소켓 연결(LOGIN -> CNSRLST -> CNSRREQ)로 안전하게 조회."""
+        """조건식 1개당 독립된 웹소켓 연결(LOGIN -> CNSRLST -> CNSRREQ)로 조회."""
         async with websockets.connect(self.ws_url, open_timeout=15) as ws:
             await ws.send(json.dumps({"trnm": "LOGIN", "token": token}))
 
@@ -436,9 +470,13 @@ class KiwoomScannerClient:
         stex_tp: str = "K",
     ) -> Dict[str, Tuple[str, List[Dict[str, str]]]]:
         token = self.issue_token()
-        clean_targets = [c.strip() for c in condition_names if c and c.strip()]
-        results: Dict[str, Tuple[str, List[Dict[str, str]]]] = {}
+        clean_targets: List[str] = []
+        for c in condition_names:
+            s = str(c or "").strip()
+            if s and s not in clean_targets:
+                clean_targets.append(s)
 
+        results: Dict[str, Tuple[str, List[Dict[str, str]]]] = {}
         for idx, cond_name in enumerate(clean_targets):
             if idx > 0:
                 await asyncio.sleep(0.5)
@@ -491,8 +529,10 @@ class KiwoomScannerClient:
             },
         )
         rows = data.get("stk_dt_pole_chart_qry") or []
-        valid_rows = [r for r in rows if isinstance(r, dict)]
-        valid_rows.sort(key=lambda r: str(r.get("dt", "")))
+        valid_rows = [
+            r for r in rows if isinstance(r, dict) and is_regular_market_row(r)
+        ]
+        valid_rows.sort(key=lambda r: re.sub(r"[^0-9]", "", str(r.get("dt", ""))))
         return valid_rows
 
     def fetch_daily_candles(self, stk_cd: str, base_dt: Optional[str] = None) -> pd.DataFrame:
@@ -510,13 +550,19 @@ class KiwoomScannerClient:
             vol = to_float(r.get("trde_qty"))
 
             if dt_digits and close_p is not None and close_p > 0:
+                valid_open = open_p if (open_p is not None and open_p > 0) else close_p
+                valid_high = high_p if (high_p is not None and high_p > 0) else close_p
+                valid_low = low_p if (low_p is not None and low_p > 0) else close_p
+                # 정규장 고가/저가 정합성 보정
+                max_bound = max(valid_open, valid_close := close_p, valid_high)
+                min_bound = min(valid_open, valid_close, valid_low)
                 records.append(
                     {
                         "date": dt_digits,
-                        "open": open_p if (open_p is not None and open_p > 0) else close_p,
-                        "high": high_p if (high_p is not None and high_p > 0) else close_p,
-                        "low": low_p if (low_p is not None and low_p > 0) else close_p,
-                        "close": close_p,
+                        "open": valid_open,
+                        "high": max_bound,
+                        "low": min_bound,
+                        "close": valid_close,
                         "volume": vol if vol is not None else 0.0,
                     }
                 )
@@ -531,7 +577,7 @@ class KiwoomScannerClient:
 
 
 # ==============================================================================
-# 4. 엔벨로프 상단·하단 판별 및 조건검색 전량 수집 로직
+# 4. 엔벨로프 및 '분빨파관련' 6개월 우하향 추세선 돌파 + a회귀 분석 로직
 # ==============================================================================
 def evaluate_envelope_signals(
     df: pd.DataFrame,
@@ -637,18 +683,178 @@ def evaluate_envelope_signals(
     }
 
 
+def evaluate_downtrend_and_a_retest(
+    df: pd.DataFrame,
+    trend_days: int = TREND_LOOKBACK_DAYS,
+    delay_days: int = A_RETEST_DELAY_DAYS,
+    tol_pct: float = A_NEAR_TOL_PCT,
+) -> Dict[str, Any]:
+    """
+    1) 최근 약 6개월(120거래일) 정규장 고점(high) 기준 우하향 추세선 상향돌파 여부 판별
+    2) ma5 > ma40 > ma20 배열이 새로 시작되는 '첫째 날' 후보 중 가장 낮은 저가(low)를 'a'로 선정
+    3) 'a' 발생일 이후 4거래일이 지난 시점부터 최근 봉까지 전체 구간에서
+       당일 저가 기준으로 'a'를 지나거나 'a ± 2%' 범위 안에 한 번이라도 닿았는지 판별
+    """
+    default_out: Dict[str, Any] = {
+        "trend_breakout": False,
+        "trend_line_price": 0.0,
+        "trend_peak1_date": "-",
+        "trend_peak2_date": "-",
+        "a_price": 0.0,
+        "a_date": "-",
+        "a_retest_hit": False,
+        "a_retest_date": "-",
+        "a_gap_pct": 0.0,
+        "bunppalpa_status": "미충족",
+    }
+
+    if df is None or len(df) < 42:
+        return default_out
+
+    work = df.copy().sort_values("date", ascending=True).reset_index(drop=True)
+    n = len(work)
+    last_idx = n - 1
+    latest_close = float(work.loc[last_idx, "close"])
+    latest_date = str(work.loc[last_idx, "date"])
+
+    # --- 1. 6개월(약 120거래일) 정규장 고점 우하향 추세선 상향돌파 판별 ---
+    win_start = max(0, n - max(20, int(trend_days)))
+    sub = work.iloc[win_start:].copy()
+    if len(sub) < 5:
+        return default_out
+
+    # 최고점(anchor1) 이후 봉들 중 우하향 직선을 그을 수 있는 고점(anchor2) 탐색
+    p1_local_pos = int(np.argmax(sub["high"].to_numpy(dtype=float)))
+    p1_idx = win_start + p1_local_pos
+    p1_high = float(work.loc[p1_idx, "high"])
+
+    trend_broken = False
+    best_line_val_at_last: Optional[float] = None
+    best_p1_date = format_yyyymmdd(str(work.loc[p1_idx, "date"]))
+    best_p2_date = "-"
+
+    if p1_idx < last_idx:
+        # p1 이후 봉에서 가장 높은 고점 또는 스윙 고점을 p2로 선택
+        after_p1 = work.iloc[p1_idx + 1 : last_idx]
+        if not after_p1.empty:
+            p2_idx = int(after_p1["high"].astype(float).idxmax())
+            p2_high = float(work.loc[p2_idx, "high"])
+            if p2_idx > p1_idx and p2_high < p1_high:
+                slope = (p2_high - p1_high) / float(p2_idx - p1_idx)
+                # slope < 0 (우하향)
+                if slope < 0:
+                    line_at_last = p1_high + slope * float(last_idx - p1_idx)
+                    best_line_val_at_last = round(float(line_at_last), 2)
+                    best_p2_date = format_yyyymmdd(str(work.loc[p2_idx, "date"]))
+
+                    # 직전 봉까지 추세선 아래/근처에 있다가 최근 봉에서 상향돌파했는지 또는 현재 추세선 상향 돌파 상태인지 확인
+                    prev_line_val = (
+                        p1_high + slope * float((last_idx - 1) - p1_idx)
+                        if last_idx - 1 >= p2_idx
+                        else p2_high
+                    )
+                    prev_close = float(work.loc[last_idx - 1, "close"])
+                    if line_at_last > 0 and latest_close > line_at_last and (
+                        prev_close <= prev_line_val * 1.01
+                    ):
+                        trend_broken = True
+
+    # --- 2. ma5 > ma40 > ma20 배열의 '첫째 날' 후보 중 최저가 기준 'a' 선정 ---
+    work["ma5"] = work["close"].rolling(window=5, min_periods=5).mean()
+    work["ma20"] = work["close"].rolling(window=20, min_periods=20).mean()
+    work["ma40"] = work["close"].rolling(window=40, min_periods=40).mean()
+
+    valid_ma_mask = (
+        work["ma5"].notna() & work["ma20"].notna() & work["ma40"].notna()
+    )
+    cond_array = valid_ma_mask & (work["ma5"] > work["ma40"]) & (work["ma40"] > work["ma20"])
+
+    # 배열이 '새로 시작되는 첫째 날' (직전 봉은 조건 불충족, 당일 봉은 조건 충족)
+    start_indices: List[int] = []
+    for idx in range(1, n):
+        if bool(cond_array.iloc[idx]) and not bool(cond_array.iloc[idx - 1]):
+            start_indices.append(idx)
+
+    # 시작 후보가 없을 경우 이미 배열이 유지 중인 최초 유효 봉 Fallback
+    if not start_indices:
+        true_pos = [i for i in range(n) if bool(cond_array.iloc[i])]
+        if true_pos:
+            start_indices.append(true_pos[0])
+
+    if not start_indices:
+        return {
+            **default_out,
+            "trend_breakout": trend_broken,
+            "trend_line_price": best_line_val_at_last or 0.0,
+            "trend_peak1_date": best_p1_date,
+            "trend_peak2_date": best_p2_date,
+            "bunppalpa_status": "우하향 돌파" if trend_broken else "미충족",
+        }
+
+    # 여러 개의 'a' 후보 중 가장 낮은 저가(low)를 가진 봉 선택
+    best_a_idx = min(start_indices, key=lambda i: float(work.loc[i, "low"]))
+    a_price = float(work.loc[best_a_idx, "low"])
+    a_date = str(work.loc[best_a_idx, "date"])
+
+    # --- 3. 'a' 발생일 이후 4거래일이 지난 시점부터 최근 봉까지 회귀 여부 확인 ---
+    check_start_idx = best_a_idx + max(1, int(delay_days)) + 1
+    retest_hit = False
+    retest_date = "-"
+
+    if a_price > 0 and check_start_idx <= last_idx:
+        band_low = a_price * (1.0 - tol_pct / 100.0)
+        band_high = a_price * (1.0 + tol_pct / 100.0)
+
+        for k in range(check_start_idx, n):
+            day_low = float(work.loc[k, "low"])
+            day_high = float(work.loc[k, "high"])
+            # 당일 저가 기준 'a'를 지나거나 'a ± 2%' 구간에 닿은 경우
+            if day_low <= band_high and day_high >= band_low:
+                retest_hit = True
+                retest_date = format_yyyymmdd(str(work.loc[k, "date"]))
+
+    gap_to_a_pct = ((latest_close - a_price) / a_price) * 100.0 if a_price > 0 else 0.0
+    matched = bool(trend_broken and retest_hit)
+
+    if matched:
+        status_label = "우하향 돌파 + a회귀 포착"
+    elif trend_broken:
+        status_label = "우하향 돌파 (a회귀 대기)"
+    elif retest_hit:
+        status_label = "a가격 회귀 (추세선 대기)"
+    else:
+        status_label = "관찰 중"
+
+    return {
+        "trend_breakout": trend_broken,
+        "trend_line_price": best_line_val_at_last or 0.0,
+        "trend_peak1_date": best_p1_date,
+        "trend_peak2_date": best_p2_date,
+        "a_price": round(a_price, 2),
+        "a_date": format_yyyymmdd(a_date),
+        "a_retest_hit": retest_hit,
+        "a_retest_date": retest_date,
+        "a_gap_pct": round(gap_to_a_pct, 2),
+        "bunppalpa_status": status_label,
+        "_bunppalpa_matched": matched,
+        "_latest_date": format_yyyymmdd(latest_date),
+    }
+
+
 def _fallback_stock_row(
     code: str,
     name: str,
     from_u: bool,
     from_l: bool,
+    from_b: bool,
     upper_cnt: int,
     lower_cnt: int,
+    bunppalpa_cnt: int,
 ) -> Dict[str, Any]:
     return {
         "종목코드": code,
         "종목명": name,
-        "상태": "영웅문 상단 검색" if from_u else "영웅문 하단 검색",
+        "상태": "영웅문 상단 검색" if from_u else ("영웅문 하단 검색" if from_l else "분빨파 검색"),
         "현재가": 0,
         "등락률(%)": 0.0,
         "상단선(20,20)": 0,
@@ -658,11 +864,13 @@ def _fallback_stock_row(
         "거래량": 0,
         "_from_upper_cond": from_u,
         "_from_lower_cond": from_l,
+        "_from_bunppalpa_cond": from_b,
         "_is_now": False,
         "_is_recent": False,
         "_upper_passed": from_u,
         "_condition_count": upper_cnt,
         "_lower_condition_count": lower_cnt,
+        "_bunppalpa_condition_count": bunppalpa_cnt,
         "_lower_passed": from_l,
         "_lower_status": "영웅문 하단 검색",
         "_lower_break_type": "-",
@@ -672,16 +880,28 @@ def _fallback_stock_row(
         "_lower_break_date": "-",
         "_lower_is_now": False,
         "_lower_is_recent": False,
+        "_bunppalpa_matched": False,
+        "_bunppalpa_status": "데이터 부족",
+        "_trend_breakout": False,
+        "_trend_line_price": 0.0,
+        "_a_price": 0.0,
+        "_a_date": "-",
+        "_a_retest_hit": False,
+        "_a_retest_date": "-",
+        "_a_gap_pct": 0.0,
     }
 
 
 def build_combined_row(
     base_info: Dict[str, Any],
     ev: Dict[str, Any],
+    bp: Dict[str, Any],
     from_upper_cond: bool,
     from_lower_cond: bool,
+    from_bunppalpa_cond: bool,
     upper_cond_count: int,
     lower_cond_count: int,
+    bunppalpa_cond_count: int,
 ) -> Dict[str, Any]:
     return {
         "종목코드": base_info["code"],
@@ -696,11 +916,13 @@ def build_combined_row(
         "거래량": ev["volume"],
         "_from_upper_cond": from_upper_cond,
         "_from_lower_cond": from_lower_cond,
+        "_from_bunppalpa_cond": from_bunppalpa_cond,
         "_is_now": ev["upper_now"],
         "_is_recent": ev["upper_recent_break"],
         "_upper_passed": from_upper_cond or ev["upper_passed"],
         "_condition_count": upper_cond_count,
         "_lower_condition_count": lower_cond_count,
+        "_bunppalpa_condition_count": bunppalpa_cond_count,
         "_lower_passed": from_lower_cond or ev["lower_passed"],
         "_lower_status": ev["lower_status"],
         "_lower_break_type": ev["lower_break_type"],
@@ -710,6 +932,15 @@ def build_combined_row(
         "_lower_break_date": ev["lower_break_date"],
         "_lower_is_now": ev["lower_now"],
         "_lower_is_recent": ev["lower_recent_break"],
+        "_bunppalpa_matched": bool(bp.get("_bunppalpa_matched")),
+        "_bunppalpa_status": str(bp.get("bunppalpa_status", "미충족")),
+        "_trend_breakout": bool(bp.get("trend_breakout")),
+        "_trend_line_price": bp.get("trend_line_price", 0.0),
+        "_a_price": bp.get("a_price", 0.0),
+        "_a_date": bp.get("a_date", "-"),
+        "_a_retest_hit": bool(bp.get("a_retest_hit")),
+        "_a_retest_date": bp.get("a_retest_date", "-"),
+        "_a_gap_pct": bp.get("a_gap_pct", 0.0),
     }
 
 
@@ -717,6 +948,7 @@ def run_scan_once(
     client: KiwoomScannerClient,
     condition_name: str = CONDITION_NAME,
     lower_condition_name: str = LOWER_CONDITION_NAME,
+    bunppalpa_condition_name: str = BUNPPALPA_CONDITION_NAME,
     stex_tp: str = "K",
     period: int = ENVELOPE_PERIOD,
     percent: float = ENVELOPE_PERCENT,
@@ -729,9 +961,10 @@ def run_scan_once(
 ) -> Tuple[str, List[Dict[str, Any]]]:
     client.issue_token(force=False)
 
-    target_names = [condition_name]
-    if lower_condition_name and lower_condition_name != condition_name:
-        target_names.append(lower_condition_name)
+    target_names: List[str] = [condition_name]
+    for cname in (lower_condition_name, bunppalpa_condition_name):
+        if cname and cname not in target_names:
+            target_names.append(cname)
 
     hits_map = client.get_multi_condition_hits(
         condition_names=target_names,
@@ -743,17 +976,20 @@ def run_scan_once(
 
     upper_seq, upper_stocks = hits_map[condition_name]
     lower_seq, lower_stocks = hits_map.get(lower_condition_name, ("-", []))
+    bunppalpa_seq, bunppalpa_stocks = hits_map.get(bunppalpa_condition_name, ("-", []))
 
     if max_items and max_items > 0:
         upper_stocks = upper_stocks[:max_items]
         lower_stocks = lower_stocks[:max_items]
+        bunppalpa_stocks = bunppalpa_stocks[:max_items]
 
     upper_codes = {item["code"] for item in upper_stocks}
     lower_codes = {item["code"] for item in lower_stocks}
+    bunppalpa_codes = {item["code"] for item in bunppalpa_stocks}
 
     merged_stocks: List[Dict[str, str]] = []
     seen_codes: set[str] = set()
-    for item in upper_stocks + lower_stocks:
+    for item in upper_stocks + lower_stocks + bunppalpa_stocks:
         c = item["code"]
         if c not in seen_codes:
             seen_codes.add(c)
@@ -762,6 +998,7 @@ def run_scan_once(
     total = len(merged_stocks)
     upper_cnt = len(upper_stocks)
     lower_cnt = len(lower_stocks)
+    bunppalpa_cnt = len(bunppalpa_stocks)
     result_rows: List[Dict[str, Any]] = []
 
     for idx, item in enumerate(merged_stocks, start=1):
@@ -769,6 +1006,7 @@ def run_scan_once(
         name = item["name"]
         from_u = code in upper_codes
         from_l = code in lower_codes
+        from_b = code in bunppalpa_codes
 
         if progress_callback:
             progress_callback(idx, total, f"{name} ({code}) 일봉 분석 중...")
@@ -783,47 +1021,68 @@ def run_scan_once(
             ev = evaluate_envelope_signals(
                 df, period=period, pct=percent, lookback_days=lookback_days
             )
+            bp = evaluate_downtrend_and_a_retest(df)
             if ev is not None:
                 result_rows.append(
                     build_combined_row(
                         {"code": code, "name": name},
                         ev,
+                        bp,
                         from_upper_cond=from_u,
                         from_lower_cond=from_l,
+                        from_bunppalpa_cond=from_b,
                         upper_cond_count=upper_cnt,
                         lower_cond_count=lower_cnt,
+                        bunppalpa_cond_count=bunppalpa_cnt,
                     )
                 )
             else:
                 result_rows.append(
-                    _fallback_stock_row(code, name, from_u, from_l, upper_cnt, lower_cnt)
+                    _fallback_stock_row(
+                        code, name, from_u, from_l, from_b, upper_cnt, lower_cnt, bunppalpa_cnt
+                    )
                 )
         except Exception:
             result_rows.append(
-                _fallback_stock_row(code, name, from_u, from_l, upper_cnt, lower_cnt)
+                _fallback_stock_row(
+                    code, name, from_u, from_l, from_b, upper_cnt, lower_cnt, bunppalpa_cnt
+                )
             )
 
         delay = pacing_sec if pacing_sec > 0 else client.pacing_sec
         if delay > 0 and idx < total:
             time.sleep(delay)
 
-    seq_label = f"{upper_seq}" if lower_seq == "-" else f"상단:{upper_seq} / 하단:{lower_seq}"
+    seq_label = f"상단:{upper_seq} / 하단:{lower_seq} / 분빨파:{bunppalpa_seq}"
     return seq_label, result_rows
 
 
-def split_upper_and_lower_rows(
+def split_sections_rows(
     raw_rows: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, int]:
+) -> Tuple[
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    int,
+    int,
+    int,
+]:
     upper_list: List[Dict[str, Any]] = []
     lower_list: List[Dict[str, Any]] = []
+    bunppalpa_list: List[Dict[str, Any]] = []
+
     upper_cond_cnt = 0
     lower_cond_cnt = 0
+    bunppalpa_cond_cnt = 0
 
     for r in raw_rows or []:
         if not isinstance(r, dict):
             continue
         upper_cond_cnt = max(upper_cond_cnt, int(to_float(r.get("_condition_count")) or 0))
         lower_cond_cnt = max(lower_cond_cnt, int(to_float(r.get("_lower_condition_count")) or 0))
+        bunppalpa_cond_cnt = max(
+            bunppalpa_cond_cnt, int(to_float(r.get("_bunppalpa_condition_count")) or 0)
+        )
 
         from_u = r.get("_from_upper_cond")
         if from_u is True or (from_u is None and r.get("_upper_passed") is True):
@@ -865,6 +1124,27 @@ def split_upper_and_lower_rows(
                 }
             )
 
+        from_b = r.get("_from_bunppalpa_cond")
+        if from_b is True:
+            bunppalpa_list.append(
+                {
+                    "종목코드": r.get("종목코드", ""),
+                    "종목명": r.get("종목명", ""),
+                    "상태": r.get("_bunppalpa_status", "미충족"),
+                    "현재가": r.get("현재가", 0),
+                    "등락률(%)": r.get("등락률(%)", 0),
+                    "추세선가": r.get("_trend_line_price", 0),
+                    "기준가a(저가)": r.get("_a_price", 0),
+                    "a발생일": r.get("_a_date", "-"),
+                    "a괴리(%)": r.get("_a_gap_pct", 0),
+                    "회귀일": r.get("_a_retest_date", "-"),
+                    "기준일": r.get("기준일", "-"),
+                    "거래량": r.get("거래량", 0),
+                    "_is_now": bool(r.get("_bunppalpa_matched")),
+                    "_is_recent": bool(r.get("_trend_breakout") or r.get("_a_retest_hit")),
+                }
+            )
+
     upper_list.sort(
         key=lambda x: (
             0 if x.get("_is_now") else (1 if x.get("_is_recent") else 2),
@@ -877,7 +1157,13 @@ def split_upper_and_lower_rows(
             (to_float(x.get("하단괴리(%)")) or 999.0),
         )
     )
-    return upper_list, lower_list, upper_cond_cnt, lower_cond_cnt
+    bunppalpa_list.sort(
+        key=lambda x: (
+            0 if x.get("_is_now") else (1 if x.get("_is_recent") else 2),
+            abs(to_float(x.get("a괴리(%)")) or 9999.0),
+        )
+    )
+    return upper_list, lower_list, bunppalpa_list, upper_cond_cnt, lower_cond_cnt, bunppalpa_cond_cnt
 
 
 # ==============================================================================
@@ -1069,14 +1355,18 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 type="password",
             ).strip()
 
-        c_n1, c_n2 = st.columns(2)
+        c_n1, c_n2, c_n3 = st.columns(3)
         with c_n1:
             upper_cond_input = st.text_input(
                 "상단 조건검색식 이름", value=cfg["upper_cond_name"]
             ).strip()
         with c_n2:
             lower_cond_input = st.text_input(
-                "하단 조건검색식 이름 (영웅문 저장명)", value=cfg["lower_cond_name"]
+                "하단 조건검색식 이름", value=cfg["lower_cond_name"]
+            ).strip()
+        with c_n3:
+            bunppalpa_cond_input = st.text_input(
+                "분빨파 조건검색식 이름", value=cfg["bunppalpa_cond_name"]
             ).strip()
 
         c_p1, c_p2, c_p3 = st.columns(3)
@@ -1138,6 +1428,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                         "secret_key": secret_key_input,
                         "upper_cond_name": upper_cond_input or CONDITION_NAME,
                         "lower_cond_name": lower_cond_input or LOWER_CONDITION_NAME,
+                        "bunppalpa_cond_name": bunppalpa_cond_input or BUNPPALPA_CONDITION_NAME,
                         "env_period": period_input,
                         "env_pct": pct_input,
                         "lookback_days": lookback_input,
@@ -1158,6 +1449,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                 client=client,
                 condition_name=upper_cond_input or CONDITION_NAME,
                 lower_condition_name=lower_cond_input or LOWER_CONDITION_NAME,
+                bunppalpa_condition_name=bunppalpa_cond_input or BUNPPALPA_CONDITION_NAME,
                 stex_tp="K",
                 period=period_input,
                 percent=pct_input,
@@ -1203,7 +1495,14 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
         scanned_at = data.get("scanned_at") or data.get("generated_at") or "-"
         seq_val = data.get("seq") or data.get("cond_seq") or "-"
         raw_rows = data.get("rows") or []
-        upper_rows, lower_rows, upper_cnt, lower_cnt = split_upper_and_lower_rows(raw_rows)
+        (
+            upper_rows,
+            lower_rows,
+            bunppalpa_rows,
+            upper_cnt,
+            lower_cnt,
+            bunppalpa_cnt,
+        ) = split_sections_rows(raw_rows)
 
         st.markdown(
             f"**마지막 실행:** `{scanned_at}` &nbsp;|&nbsp; "
@@ -1211,6 +1510,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
             f"**기준:** `({cfg['env_period']}, {cfg['env_pct']:g})` / 이전 `{cfg['lookback_days']}`거래일"
         )
 
+        # 1번째 섹션: 엔벨로프 상단돌파
         render_signal_section(
             section_title="📈 엔벨로프 상단돌파 (영웅문 검색 종목)",
             rows=upper_rows,
@@ -1235,6 +1535,7 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
 
         st.divider()
 
+        # 2번째 섹션: 엔벨로프 하단돌파
         render_signal_section(
             section_title="📉 엔벨로프 하단돌파 (영웅문 검색 종목)",
             rows=lower_rows,
@@ -1259,6 +1560,33 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
             empty_msg="하단 조건검색에서 포착된 종목이 없습니다.",
         )
 
+        st.divider()
+
+        # 3번째 섹션: 분빨파관련 6개월 우하향 추세선 돌파 + a회귀 포착
+        render_signal_section(
+            section_title="🎯 분빨파 우하향 돌파 & a가격 회귀 포착",
+            rows=bunppalpa_rows,
+            condition_count=bunppalpa_cnt,
+            now_label="우하향 돌파 + a회귀",
+            recent_label="추세선/a접촉 이력",
+            radio_key="bunppalpa_filter_radio",
+            columns=[
+                "종목코드",
+                "종목명",
+                "상태",
+                "현재가",
+                "등락률(%)",
+                "추세선가",
+                "기준가a(저가)",
+                "a발생일",
+                "a괴리(%)",
+                "회귀일",
+                "기준일",
+                "거래량",
+            ],
+            empty_msg="'분빨파관련' 조건검색에서 포착된 종목이 없습니다.",
+        )
+
         with st.expander("📋 조건검색 전체 종목 상세 보기", expanded=False):
             if raw_rows:
                 df_all = pd.DataFrame(raw_rows)
@@ -1267,10 +1595,13 @@ def render_live_board(cfg: Dict[str, Any]) -> None:
                     "종목명",
                     "상태",
                     "_lower_status",
+                    "_bunppalpa_status",
                     "현재가",
                     "등락률(%)",
                     "상단괴리(%)",
                     "_lower_gap_pct",
+                    "_a_price",
+                    "_a_gap_pct",
                     "기준일",
                     "거래량",
                 ]
